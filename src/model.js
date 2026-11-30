@@ -1,10 +1,12 @@
 import {NOTIFICATIONS_ENABLED,assertBasicMutation} from './features.js';
 import {validateLink,stageV3} from './notification-v3.js';
 export const STORAGE_KEY = 'my-schedule.prototype.v1';
+export const V4_STORAGE_KEY = 'my-schedule.prototype.v4';
 export const MIN_DATE = '2000-01-01';
 export const MAX_DATE = '2100-12-31';
 export const MAX_EVENT_END = '2101-01-01T00:00';
 export const LIMITS = Object.freeze({ items: 1000, history: 10000, excluded: 512, totalExcluded: 4096, storageChars: 2000000, eventDays: 366 });
+export const STATE_VERSIONS = Object.freeze([1,2,3,4]);
 export const REPEATS = Object.freeze({ none: '繰り返さない', daily: '毎日', weekly: '毎週', biweekly: '2週間ごと', monthly: '毎月', yearly: '毎年' });
 const DAY = 86400000;
 const DAY_STEPS = {daily:1, weekly:7, biweekly:14};
@@ -145,9 +147,12 @@ export function notificationFromLocal(enabled,value,previous,now=new Date()){
   return result;
 }
 export function validateState(s) {
-  if (!s || ![1,2,3].includes(s.version) || !Array.isArray(s.items) || !Array.isArray(s.history) || s.items.length > LIMITS.items || s.history.length > LIMITS.history) throw Error('保存形式が不正、または保存件数の上限です');
-  knownKeys(s,s.version===3?['version','items','history','notificationLink']:['version','items','history']);
-  if(s.version===3)validateLink(s.notificationLink);
+  if (!s || !STATE_VERSIONS.includes(s.version) || !Array.isArray(s.items) || !Array.isArray(s.history) || s.items.length > LIMITS.items || s.history.length > LIMITS.history) throw Error('保存形式が不正、または保存件数の上限です');
+  const fields=['version','items','history'];
+  if(s.version>=3)fields.push('notificationLink');
+  if(s.version===4)fields.push('saveGeneration','saveRevision','taskSeries');
+  knownKeys(s,fields);
+  if(s.version===3||Object.hasOwn(s,'notificationLink'))validateLink(s.notificationLink);
   s.items.forEach(validateItem);
 
   if(s.version===1&&s.items.some(item=>Object.hasOwn(item,'notification')))throw Error('通知設定には保存形式v2が必要です');
@@ -166,7 +171,9 @@ export function validateState(s) {
   for (const h of s.history) {
     if (!h || !idValid(h.id) || ids.has(h.id) || typeof h.title !== 'string' || !h.title.trim() || h.title.length > 160 || typeof h.completedAt !== 'string' || h.completedAt.length > 32 || !Number.isFinite(Date.parse(h.completedAt)) || (h.due !== null && !validDate(h.due))) throw Error('完了履歴が不正です');
     ids.add(h.id);
-    knownKeys(h,['id','title','due','completedAt','sourceId','seriesId','task','restoredAt']);
+    const fields=['id','title','due','completedAt','sourceId','seriesId','task','restoredAt'];
+    if(s.version===4)fields.push('occurrence','restoredItemId');
+    knownKeys(h,fields);
     if(h.task===undefined&&(h.sourceId!==undefined||h.seriesId!==undefined||h.restoredAt!==undefined))throw Error('履歴の復元情報が不足しています');
     if (h.task !== undefined) {
       validateItem(h.task);
@@ -175,25 +182,209 @@ export function validateState(s) {
     }
     if (h.restoredAt !== undefined && (typeof h.restoredAt !== 'string' || h.restoredAt.length > 32 || !Number.isFinite(Date.parse(h.restoredAt)))) throw Error('復元履歴が不正です');
   }
+  if(s.version===4)exclusions+=validateTaskSeries(s,byId);
   if (exclusions > LIMITS.totalExcluded) throw Error('繰り返しの除外データが多すぎます');
   return s;
 }
+function record(value,fields){
+  return value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===fields.length&&fields.every(key=>Object.hasOwn(value,key));
+}
+const validSlot=slot=>Number.isSafeInteger(slot)&&slot>=0&&slot<=calendarOrdinal(MAX_DATE)-calendarOrdinal(MIN_DATE);
+const taskRuleAt=(rules,slot)=>rules.findLast(rule=>rule.fromSlot<=slot);
+function validateTaskSeries(state,items){
+  const invalid=()=>{throw Error('繰り返しタスクの発生回・関連情報が不正です');};
+  if(!idValid(state.saveGeneration)||!idValid(state.saveRevision)||!Array.isArray(state.taskSeries)||state.taskSeries.length>LIMITS.items)invalid();
+  const activeSeries=new Map(state.items.filter(item=>item.type==='task'&&item.repeat!=='none').map(item=>[item.seriesId||item.id,item.id]));
+  const series=new Map(),detached=new Set(),restored=new Set();
+  let size=0;
+  for(const entry of state.taskSeries){
+    const fields=['seriesId','itemId','currentSlot','rules','exceptions'];
+    const hasRetiredRules=entry&&Object.hasOwn(entry,'retiredRules');
+    if(hasRetiredRules)fields.push('retiredRules');
+    if(!record(entry,fields)||!idValid(entry.seriesId)||series.has(entry.seriesId)||
+      !Array.isArray(entry.rules)||!entry.rules.length||!Array.isArray(entry.exceptions)||
+      hasRetiredRules&&!Array.isArray(entry.retiredRules))invalid();
+    const retiredRules=entry.retiredRules??[];
+    const ruleAndExceptionCount=entry.rules.length+retiredRules.length+entry.exceptions.length;
+    if(ruleAndExceptionCount>LIMITS.excluded)invalid();
+    size+=ruleAndExceptionCount;
+    if(size>LIMITS.totalExcluded)invalid();
+    const item=items.get(entry.itemId),generations=new Map(),retiredGenerations=new Map();
+    const dateForRule=(rule,slot)=>recurrenceDate(rule.base,rule.repeat,slot-rule.fromSlot,rule.anchorDay,rule.anchorMonth);
+    const validateRule=rule=>{
+      if(!record(rule,['fromSlot','base','repeat','anchorDay','anchorMonth','generation'])||!validSlot(rule.fromSlot)||
+        !validDate(rule.base)||!Object.hasOwn(REPEATS,rule.repeat)||rule.repeat==='none'||!idValid(rule.generation)||
+        generations.has(rule.generation)||retiredGenerations.has(rule.generation))invalid();
+      anchors(rule.anchorDay,rule.anchorMonth);
+      if(dateForRule(rule,rule.fromSlot)!==rule.base)invalid();
+    };
+    let previousRule=null;
+    for(const rule of entry.rules){
+      validateRule(rule);
+      if(previousRule){
+        if(rule.fromSlot<=previousRule.fromSlot)invalid();
+        const lastDate=dateForRule(previousRule,rule.fromSlot-1);
+        if(!lastDate||lastDate>=rule.base)invalid();
+      }
+      generations.set(rule.generation,rule);
+      previousRule=rule;
+    }
+    // Retired generations only establish provenance for original deadlines.
+    for(const rule of retiredRules){
+      validateRule(rule);
+      retiredGenerations.set(rule.generation,rule);
+    }
+    const ruleAt=slot=>taskRuleAt(entry.rules,slot);
+    const slotDate=slot=>{
+      if(!validSlot(slot))invalid();
+      const rule=ruleAt(slot),date=rule&&dateForRule(rule,slot);
+      if(!validDate(date))invalid();
+      return date;
+    };
+    if(entry.itemId===null){
+      if(entry.currentSlot!==null||activeSeries.has(entry.seriesId))invalid();
+    }else if(!item||item.type!=='task'||item.repeat==='none'||(item.seriesId||item.id)!==entry.seriesId||
+      slotDate(entry.currentSlot)!==item.due||item.excluded.includes(item.due)||
+      ruleAt(entry.currentSlot).repeat!==item.repeat)invalid();
+    const occupied=new Set();
+    for(const exception of entry.exceptions){
+      const fields=['slotNo','kind','originalDue','taskId'];
+      const hasOriginalRule=exception&&Object.hasOwn(exception,'originalRuleGeneration');
+      if(hasOriginalRule)fields.push('originalRuleGeneration');
+      if(!record(exception,fields)||!['deleted','detached'].includes(exception.kind)||
+        occupied.has(exception.slotNo)||exception.slotNo===entry.currentSlot||!validDate(exception.originalDue))invalid();
+      const effectiveDate=slotDate(exception.slotNo);
+      if(hasOriginalRule){
+        const originalRule=retiredGenerations.get(exception.originalRuleGeneration)??generations.get(exception.originalRuleGeneration);
+        if(!originalRule||dateForRule(originalRule,exception.slotNo)!==exception.originalDue)invalid();
+      }else if(effectiveDate!==exception.originalDue)invalid();
+      if(exception.taskId!==null){
+        const target=items.get(exception.taskId);
+        if(exception.kind!=='detached'||!idValid(exception.taskId)||detached.has(exception.taskId)||
+          !target||target.type!=='task'||target.repeat!=='none')invalid();
+        detached.add(exception.taskId);
+      }
+      occupied.add(exception.slotNo);
+    }
+    series.set(entry.seriesId,{entry,slotDate,occupied});
+  }
+  for(const history of state.history){
+    if(Object.hasOwn(history,'occurrence')){
+      const ref=history.occurrence,seriesEntry=series.get(ref?.seriesId);
+      if(!record(ref,['seriesId','slotNo'])||!seriesEntry||ref.seriesId!==history.seriesId||
+        !history.task||history.task.repeat==='none'||seriesEntry.slotDate(ref.slotNo)!==history.due||
+        seriesEntry.entry.currentSlot===ref.slotNo||seriesEntry.occupied.has(ref.slotNo)||
+        Object.hasOwn(history,'restoredAt')!==Object.hasOwn(history,'restoredItemId'))invalid();
+      seriesEntry.occupied.add(ref.slotNo);
+    }
+    if(Object.hasOwn(history,'restoredItemId')){
+      const id=history.restoredItemId,target=items.get(id);
+      if(!history.task||!history.restoredAt||!idValid(id)||id===history.sourceId||restored.has(id)||detached.has(id)||
+        target&&(target.type!=='task'||target.repeat!=='none'))invalid();
+      restored.add(id);
+    }
+  }
+  return size;
+}
 function validateNotificationState(s){
-  if(s.version===3)for(const record of s.notificationLink.records){
+  for(const record of s.notificationLink?.records??[]){
     const item=s.items.find(item=>item.id===record.itemId),d=record.desired;
     if(d.enabled&&(!item||item.type!=='event'||item.repeat!=='none'||!item.notification?.enabled||item.title!==d.title||item.notification.notifyAt!==d.notifyAt)||!d.enabled&&item?.notification?.enabled)throw Error('通知希望と予定が一致しません');
   }
   return s;
 }
 export function parseState(raw) {
-  if (typeof raw !== 'string' || raw.length > LIMITS.storageChars) throw Error('保存データが大きすぎます');
-  return validateNotificationState(validateState(JSON.parse(raw)));
+  if (typeof raw !== 'string') throw Error('保存文字列を確認できません');
+  if (raw.length > LIMITS.storageChars) throw Object.assign(Error('保存データが大きすぎるため形式を確認できません'),{code:'state-size'});
+  const data=JSON.parse(raw);
+  if(Number.isSafeInteger(data?.version)&&data.version>4)throw Object.assign(Error('この保存形式は現在のアプリでは未対応です'),{code:'unsupported-version'});
+  return validateNotificationState(validateState(data));
 }
 export function serializeState(state) {
   validateNotificationState(validateState(state));
   const raw = JSON.stringify(state);
   if (raw.length > LIMITS.storageChars) throw Error('保存容量の上限です。データは変更していません');
   return raw;
+}
+export function upgradeStateToV4(state,generation){
+  const original=serializeState(state),draft=JSON.parse(original);
+  draft.saveGeneration=generation;
+  draft.saveRevision=generation;
+  if(draft.version!==4){
+    draft.taskSeries=[];
+    draft.version=4;
+    const {saveGeneration,saveRevision,taskSeries,...legacy}=draft;
+    legacy.version=state.version;
+    if(serializeState(legacy)!==original)throw Error('移行前後の保存内容が一致しません');
+  }
+  return parseState(serializeState(draft));
+}
+const taskRulesByGeneration=entry=>new Map([...entry.rules,...(entry.retiredRules??[])].map(rule=>[rule.generation,rule]));
+// A valid saved series may contain an unresolved mapping from an earlier v4 candidate.
+export function taskRuleMappingConflicts(state){
+  const conflicts=new Map();
+  for(const entry of state.taskSeries??[]){
+    if(!entry.exceptions.length)continue;
+    const originals=taskRulesByGeneration(entry);
+    const slots=[];
+    for(const {slotNo,originalRuleGeneration} of entry.exceptions){
+      const original=originals.get(originalRuleGeneration);
+      const effective=taskRuleAt(entry.rules,slotNo);
+      if(original&&original.repeat!==effective.repeat)slots.push(slotNo);
+    }
+    if(slots.length)conflicts.set(entry.seriesId,slots);
+  }
+  return conflicts;
+}
+function taskRuleMappingError(seriesId,slotNo){
+  return Object.assign(Error(`系列「${seriesId}」の発生回 ${slotNo} は、周期変更後の対応先を確認してください`),
+    {code:'task-rule-mapping',seriesId,slotNo});
+}
+export function assertTaskRuleMappings(candidate,previous){
+  validateState(candidate);
+  for(const [seriesId,[slotNo]] of taskRuleMappingConflicts(candidate)){
+    throw taskRuleMappingError(seriesId,slotNo);
+  }
+  if(!previous)return;
+  const nextSeries=new Map(candidate.taskSeries?.map(entry=>[entry.seriesId,entry]));
+  for(const prior of previous.taskSeries??[]){
+    if(!prior.exceptions.length)continue;
+    const {seriesId}=prior,next=nextSeries.get(seriesId);
+    if(!next)throw taskRuleMappingError(seriesId,prior.exceptions[0].slotNo);
+    if(JSON.stringify(prior.rules)===JSON.stringify(next.rules)&&
+      JSON.stringify(prior.retiredRules)===JSON.stringify(next.retiredRules))continue;
+    const nextExceptions=new Map(next.exceptions.map(exception=>[exception.slotNo,exception]));
+    const previousRules=taskRulesByGeneration(prior),nextRules=taskRulesByGeneration(next);
+    for(const old of prior.exceptions){
+      const {slotNo}=old,exception=nextExceptions.get(slotNo);
+      if(!exception||exception.kind!==old.kind||exception.taskId!==old.taskId||exception.originalDue!==old.originalDue)
+        throw taskRuleMappingError(seriesId,slotNo);
+      const oldEffective=taskRuleAt(prior.rules,slotNo),effective=taskRuleAt(next.rules,slotNo);
+      const generation=exception.originalRuleGeneration;
+      // An omitted generation can only be supplied from the rule proven by the old slot.
+      const original=previousRules.get(old.originalRuleGeneration??oldEffective.generation);
+      const retained=nextRules.get(generation);
+      const preserved=old.originalRuleGeneration===undefined&&generation===undefined||
+        retained&&generation===original.generation&&Object.keys(original).every(key=>retained[key]===original[key]);
+      if(oldEffective.repeat!==effective.repeat||!preserved)
+        throw taskRuleMappingError(seriesId,slotNo);
+    }
+  }
+}
+export function assertV4Mutation(before,after){
+  if(before.version!==4&&after.version!==4)return;
+  const fail=()=>{throw Error('保存世代または発生回に関係するデータはこの段階の通常編集では変更できません');};
+  if(before.version!==after.version||before.saveGeneration!==after.saveGeneration||before.saveRevision!==after.saveRevision)fail();
+  if(JSON.stringify(before.taskSeries)!==JSON.stringify(after.taskSeries)){
+    assertTaskRuleMappings(after,before);
+    fail();
+  }
+  const seriesIds=new Set(before.taskSeries.map(entry=>entry.seriesId));
+  const itemIds=new Set(before.taskSeries.flatMap(entry=>[entry.itemId,...entry.exceptions.map(exception=>exception.taskId)]));
+  const protectedItem=item=>itemIds.has(item.id)||item.type==='task'&&item.repeat!=='none'&&seriesIds.has(item.seriesId||item.id);
+  const protectedHistory=history=>seriesIds.has(history.seriesId)||itemIds.has(history.sourceId)||Object.hasOwn(history,'restoredItemId');
+  if(JSON.stringify(before.items.filter(protectedItem))!==JSON.stringify(after.items.filter(protectedItem))||
+    JSON.stringify(before.history.filter(protectedHistory))!==JSON.stringify(after.history.filter(protectedHistory)))fail();
 }
 function completedTaskDates(state) {
   const completed=new Map();
@@ -203,12 +394,35 @@ function completedTaskDates(state) {
   }
   return completed;
 }
+// Old completion dates remain unresolved. Consumers must not assign them to a slot by date.
+export function legacyOccurrenceConflicts(state){
+  const tracked=new Set(state.taskSeries?.map(entry=>entry.seriesId));
+  const dates=new Map();
+  if(!tracked.size)return dates;
+  for(const h of state.history){
+    if(!h.occurrence&&h.task&&h.task.repeat!=='none'&&!h.restoredAt&&tracked.has(h.seriesId)){
+      if(!dates.has(h.seriesId))dates.set(h.seriesId,new Set());
+      dates.get(h.seriesId).add(h.due);
+    }
+  }
+  return dates;
+}
 export function taskRecurrences(state, today = dateKey()) {
   const results = new Map();
   if (!validDate(today)) return results;
   const completed = completedTaskDates(state);
+  const tracked=new Set(state.taskSeries?.map(entry=>entry.itemId));
+  const conflicts=legacyOccurrenceConflicts(state);
+  const mappingConflicts=taskRuleMappingConflicts(state);
   for (const t of state.items) if (t.type === 'task' && t.repeat !== 'none') {
-    const dates = completed.get(t.seriesId || t.id);
+    const seriesId=t.seriesId||t.id;
+    if(tracked.has(t.id)){
+      const legacyConflict=conflicts.get(seriesId)?.has(t.due);
+      const ruleMappingSlots=mappingConflicts.get(seriesId);
+      if(legacyConflict||ruleMappingSlots)results.set(t.id,{blocked:true,legacyConflict,ruleMappingSlots});
+      continue;
+    }
+    const dates = completed.get(seriesId);
     results.set(t.id, {
       due: firstOnOrAfter(t, today, dates),
       blocked: t.excluded.includes(t.due) || dates?.has(t.due) === true,
@@ -669,6 +883,7 @@ function transaction(state, action) {
   const draft=structuredClone(state);
   const result=action(draft);
   assertBasicMutation(state,draft);
+  assertV4Mutation(state,draft);
   if(NOTIFICATIONS_ENABLED&&draft.version===3)stageV3(state,draft);
   serializeState(draft);
   state.items=draft.items;

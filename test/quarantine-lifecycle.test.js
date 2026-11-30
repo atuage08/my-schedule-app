@@ -17,7 +17,7 @@ async function raw(file){const bytes=new Uint8Array(await file.arrayBuffer());le
 
 test('review reproduction: A -> verified recovery -> B exports B, never stale A',async()=>{
   const f=await fixture();assert.equal((await f.store.restore(f.preview(),approval)).ok,true);
-  assert.equal(f.store.currentCorruption,null);assert.equal(f.store.retainedQuarantineInfo().length,0);
+  assert.equal(f.store.currentRawSnapshot,null);assert.equal(f.store.retainedQuarantineInfo().length,0);
   f.values.set(STORAGE_KEY,B);await f.store.refresh();const artifact=f.store.quarantine();
   assert.equal(artifact.source,'current');assert.equal(await raw(artifact.file),B);assert.equal(artifact.currentMatch,true);
   assert.ok(artifact.capturedAt&&artifact.checkedAt);assert.ok(artifact.file.name.includes('current'));
@@ -35,12 +35,12 @@ test('review reproduction: failed recovery of A -> observed B exports B and labe
 test('changed storage without a refresh blocks stale current export before producing any artifact',async()=>{
   const f=await fixture();f.writeFail();await f.store.restore(f.preview(),approval);f.values.set(STORAGE_KEY,B);
   assert.throws(()=>f.store.quarantine(),error=>error.reason==='quarantine-conflict');
-  assert.equal(f.store.currentCorruption.raw,B);assert.equal(await raw(f.store.quarantine().file),B);
+  assert.equal(f.store.currentRawSnapshot.raw,B);assert.equal(await raw(f.store.quarantine().file),B);
 });
 
 test('unverified A retains A while newly observed B is a distinct current snapshot',async()=>{
   const f=await fixture();f.readbackFail();assert.equal((await f.store.restore(f.preview(),approval)).committed,null);
-  assert.equal(f.store.status,'unverified');assert.equal(f.store.currentCorruption,null);
+  assert.equal(f.store.status,'unverified');assert.equal(f.store.currentRawSnapshot,null);
   f.readFail(false);f.values.set(STORAGE_KEY,B);await f.store.refresh();
   assert.equal(f.store.status,'unverified');assert.equal(f.store.writable,false);
   assert.equal(await raw(f.store.quarantine().file),B);const retained=f.store.retainedQuarantine();
@@ -56,20 +56,20 @@ test('unreadable storage blocks current export but permits explicitly historical
 test('prepared current file must be rechecked immediately before share/download and receipt',async()=>{
   const f=await fixture(),artifact=f.store.quarantine();f.values.set(STORAGE_KEY,B);
   assert.throws(()=>f.store.verifyQuarantine(artifact),error=>error.reason==='quarantine-conflict');
-  assert.equal(f.store.currentCorruption.raw,B);assert.equal(f.values.get(STORAGE_KEY),B);
+  assert.equal(f.store.currentRawSnapshot.raw,B);assert.equal(f.values.get(STORAGE_KEY),B);
   const replacement=f.store.quarantine();assert.doesNotThrow(()=>f.store.verifyQuarantine(replacement));
 });
 
 for(const replacement of ['valid','missing'])test('current export stops if corruption is no longer current: '+replacement,async()=>{
   const f=await fixture();if(replacement==='valid')f.values.set(STORAGE_KEY,serializeState(source.data));else f.values.delete(STORAGE_KEY);
-  assert.throws(()=>f.store.quarantine(),error=>error.reason==='quarantine-conflict');assert.equal(f.store.currentCorruption,null);
+  assert.throws(()=>f.store.quarantine(),error=>error.reason==='quarantine-conflict');assert.equal(f.store.currentRawSnapshot,null);
   assert.throws(()=>f.store.quarantine(),error=>error.reason==='quarantine-missing');
 });
 
 test('verified recovery retires failed-attempt targets and expires their prepared historical artifacts',async()=>{
   const f=await fixture();f.writeFail();await f.store.restore(f.preview(),approval);const target=f.store.retainedQuarantineInfo()[0],artifact=f.store.retainedQuarantine(target.id);
   f.writeFail(false);assert.equal((await f.store.restore(f.preview(),approval)).ok,true);
-  assert.equal(f.store.retainedQuarantineInfo().length,0);assert.equal(f.store.currentCorruption,null);
+  assert.equal(f.store.retainedQuarantineInfo().length,0);assert.equal(f.store.currentRawSnapshot,null);
   assert.throws(()=>f.store.verifyQuarantine(artifact),error=>error.reason==='quarantine-expired');
 });
 
@@ -91,13 +91,14 @@ test('retention exhaustion refuses a new write rather than silently evicting old
 test('successful recovery still permits ordinary completion and a subsequent normal restore',async()=>{
   const f=await fixture();assert.equal((await f.store.restore(f.preview(),approval)).ok,true);
   assert.equal((await f.store.mutate(data=>complete(data,'sample-task-1'))).ok,true);assert.equal(f.store.state.history.length,1);
+  await f.store.confirmBackup(await f.store.backup());
   assert.equal((await f.store.restore(f.store.preview(source),approval)).ok,true);assert.equal(f.store.state.history.length,0);assert.equal(f.store.protection,null);
 });
 
 test('backup and redraw observations cannot release protection or discard a retained preimage',async()=>{
   const f=await fixture();f.readbackFail();await f.store.restore(f.preview(),approval);f.readFail(false);
   await f.store.refresh();await f.store.backup();const info=f.store.retainedQuarantineInfo();
-  assert.equal(f.store.status,'unverified');assert.equal(f.store.currentCorruption,null);assert.equal(await raw(f.store.retainedQuarantine().file),A);
+  assert.equal(f.store.status,'unverified');assert.equal(f.store.currentRawSnapshot,null);assert.equal(await raw(f.store.retainedQuarantine().file),A);
   assert.deepEqual(f.store.retainedQuarantineInfo(),info);assert.equal((await f.store.mutate(d=>{d.items=[];})).ok,false);assert.equal(f.writes,1);
 });
 

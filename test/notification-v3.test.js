@@ -41,12 +41,15 @@ test('v3 backup roundtrip is exact; restore candidates suspend all saved request
   assert.equal(JSON.parse(await backup.file.text()).formatVersion,3);assert.equal(serializeState(decoded.data),raw);
   const preview=f.store.preview(decoded);assert.equal(preview.plan.candidate.notificationLink.records[0].pending.status,'suspended');assert.equal(serializeState(decoded.data),raw);
   assert.equal((await f.store.restore(preview,{replace:false})).ok,false);assert.equal(serializeState(f.store.state),raw);
+  await f.store.confirmBackup(await f.store.backup());
   assert.equal((await f.store.restore(preview,{replace:true})).ok,true);assert.equal(f.store.state.notificationLink.mode,'review');assert.equal(f.store.state.notificationLink.records[0].pending.status,'suspended');
 });
 test('v3 restores through emergency recovery and legacy v1/v2 restores still work',async()=>{
   const f=await fixture();await save(f.store,pause);const source=await readBackupFile((await createBackup(f.store.state,now)).file);
   f.map.set(STORAGE_KEY,'broken');await f.store.refresh();assert.equal((await f.store.restore(f.store.preview(source),{replace:true,emergency:true,quarantine:'skip'})).ok,true);assert.equal(f.store.state.notificationLink.records[0].pending.status,'suspended');
-  const old=await readBackupFile((await createBackup(f.data,now)).file);assert.equal((await f.store.restore(f.store.preview(old),{replace:true})).ok,true);assert.equal(f.store.state.version,2);
+  const old=await readBackupFile((await createBackup(f.data,now)).file);
+  await f.store.confirmBackup(await f.store.backup());
+  assert.equal((await f.store.restore(f.store.preview(old),{replace:true})).ok,true);assert.equal(f.store.state.version,2);
 });
 test('v3 archive failure or primary failure leaves v2 unchanged',async()=>{
   for(const keyToFail of [MIGRATION_V3_KEY,STORAGE_KEY]){

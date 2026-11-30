@@ -88,6 +88,7 @@ test('v1-v3 backups retain all data; explicit restore preserves notification IDs
     const artifact=await createBackup(before,now),source=await readBackupFile(artifact.file);assert.deepEqual(source.data,before);
     const preview=f.store.preview(source);
     assert.deepEqual(preview.plan.retained,[{title:boundary.title,due:boundary.due}]);
+    await f.store.confirmBackup(await f.store.backup());
     const saved=await f.store.restore(preview,{replace:true});assert.equal(saved.ok,true);assert.equal(f.store.state.version,version);assert.deepEqual(f.store.state.items,before.items);assert.deepEqual(f.store.state.history,before.history);
     if(version===3){const r=f.store.state.notificationLink.records[0];assert.equal(r.pending.operationId,before.notificationLink.records[0].pending.operationId);assert.equal(r.pending.status,'suspended');assert.equal(f.store.state.notificationLink.mode,'review');}
     assert.equal((await f.store.backup()).data.version,version);
@@ -120,7 +121,7 @@ test('app entry points use the common gate for UI and all result events',async()
   assert.match(source,/connectionUI=NOTIFICATIONS_ENABLED\?createConnectionUI/);
   assert.match(source,/if\(NOTIFICATIONS_ENABLED\)\{\s*window.addEventListener\('hashchange'/);
   assert.match(source,/supportsNotification=NOTIFICATIONS_ENABLED&&/);
-  assert.match(source,/if\(isProtectedItem\(state,original\)\)/);
+  assert.match(source,/const protectedItem=isProtectedItem\(state,original\);\s*if\(store.status==='migration-required'\|\|protectedItem\|\|recurrence\?\.legacyConflict\|\|recurrence\?\.ruleMappingSlots\)/);
   assert.match(source,/queueRemovals:NOTIFICATIONS_ENABLED&&/);
 });
 

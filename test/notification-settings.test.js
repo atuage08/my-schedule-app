@@ -56,10 +56,12 @@ test('failed v2 save and invalid backup restore preserve v1 raw data',async()=>{
 test('normal restoration and emergency recovery retain v2 settings, with v1 restoration still supported',async()=>{
   const backup=await readBackupFile((await createBackup(v2(),now)).file),f=await storeFixture();
   let preview=await f.store.preview(backup);
+  await f.store.confirmBackup(await f.store.backup());
   assert.equal((await f.store.restore(preview,{replace:true})).ok,true);assert.deepEqual(f.store.state.items[0].notification,enabled());
   f.map.set(STORAGE_KEY,'broken');await f.store.refresh();preview=await f.store.preview(backup);
   assert.equal((await f.store.restore(preview,{replace:true,emergency:true,quarantine:'skip'})).ok,true);assert.equal(f.store.state.version,2);
   const old=await readBackupFile((await createBackup(seed('2026-11-17'),now)).file);preview=await f.store.preview(old);
+  await f.store.confirmBackup(await f.store.backup());
   assert.equal((await f.store.restore(preview,{replace:true})).ok,true);assert.equal(f.store.state.version,1);
 });
 test('task completion undo and event deletion preserve v2 validity and notification history policy',()=>{

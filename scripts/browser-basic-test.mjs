@@ -207,14 +207,14 @@ try{
   const baseline=await measureAgenda();
   const initialStart=performance.now();
   const largeAgenda=await command('Runtime.evaluate',{expression:`(async()=>{
-    const {STORAGE_KEY}=await import('./src/model.js');
+    const {V4_STORAGE_KEY:STORAGE_KEY}=await import('./src/model.js');
     document.querySelector('#close').click();
     history.replaceState(null,'',location.pathname);
     const items=Array.from({length:1000},(_,i)=>({
       id:'large-'+String(i).padStart(4,'0'),type:'event',title:'架空の負荷試験 '+i,
       start:'2026-01-01T00:00',end:'2027-01-02T00:00',allDay:false,repeat:'daily',excluded:[]
     }));
-    const raw=JSON.stringify({version:1,items,history:[]});
+    const raw=JSON.stringify({version:4,items,history:[],taskSeries:[],saveGeneration:'fictional-agenda',saveRevision:'fictional-agenda'});
     localStorage.setItem(STORAGE_KEY,raw);
     const Clock=globalThis.Date,instant=new Clock('2027-01-01T12:00').getTime();
     globalThis.Date=class extends Clock{constructor(...args){super(...(args.length?args:[instant]));}static now(){return instant;}};
@@ -265,12 +265,12 @@ try{
   console.log('1000 long daily series at 320px: '+JSON.stringify({initialMs,pageMs,editorAndReturnMs,baseline,firstPage,afterNavigation,visibleRows:loaded.rows}));
 
   const heavyCalendar=await command('Runtime.evaluate',{expression:`(async()=>{
-    const {STORAGE_KEY}=await import('./src/model.js');
+    const {V4_STORAGE_KEY:STORAGE_KEY}=await import('./src/model.js');
     const items=JSON.parse(localStorage.getItem(STORAGE_KEY)).items.map((item,index)=>{
       const time=String(Math.floor(index/60)).padStart(2,'0')+':'+String(index%60).padStart(2,'0');
       return {...item,id:'staggered-'+item.id,start:'2026-01-01T'+time,end:'2027-01-02T'+time};
     });
-    localStorage.setItem(STORAGE_KEY,JSON.stringify({version:1,items,history:[]}));
+    localStorage.setItem(STORAGE_KEY,JSON.stringify({version:4,items,history:[],taskSeries:[],saveGeneration:'fictional-calendar',saveRevision:'fictional-calendar'}));
     window.dispatchEvent(new StorageEvent('storage',{key:STORAGE_KEY}));
     const Clock=globalThis.Date,may=new Clock('2027-05-01T12:00').getTime();
     globalThis.Date=class extends Clock{constructor(...args){super(...(args.length?args:[may]));}static now(){return may;}};
@@ -336,13 +336,13 @@ try{
   console.log('Calendar month at 320/390/430px and 1000 distinct daily schedules passed: '+JSON.stringify({inputMs,finishMs,full42Ms}));
 
   const loadTasks=await command('Runtime.evaluate',{expression:`(async()=>{
-    const {STORAGE_KEY}=await import('./src/model.js');
+    const {V4_STORAGE_KEY:STORAGE_KEY}=await import('./src/model.js');
     const before=performance.now();
     const items=Array.from({length:1000},(_,i)=>({
       id:'bulk-task-'+String(i).padStart(4,'0'),type:'task',due:'2027-05-01',pinned:false,repeat:'none',excluded:[],
       title:i===0?'A9'.repeat(80):i===1?'長い日本語の架空タスク名'.repeat(12):'架空タスク '+i
     }));
-    const raw=JSON.stringify({version:1,items,history:[]});
+    const raw=JSON.stringify({version:4,items,history:[],taskSeries:[],saveGeneration:'fictional-tasks',saveRevision:'fictional-tasks'});
     sessionStorage.setItem('bulk-task-snapshot',raw);
     localStorage.setItem(STORAGE_KEY,raw);
     const active=document.querySelector('[data-nav="1"]');
@@ -420,7 +420,7 @@ try{
       throw Error('Task title overflow at '+width+'px: '+JSON.stringify(taskLayout.result?.value));
   }
   const rawPreserved=await command('Runtime.evaluate',{expression:`(async()=>{
-    const {STORAGE_KEY}=await import('./src/model.js');
+    const {V4_STORAGE_KEY:STORAGE_KEY}=await import('./src/model.js');
     return localStorage.getItem(STORAGE_KEY)===sessionStorage.getItem('bulk-task-snapshot');
   })()`,awaitPromise:true,returnByValue:true},sessionId);
   if(rawPreserved.result?.value!==true)throw Error('Task page navigation changed saved data');

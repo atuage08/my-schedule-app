@@ -49,6 +49,7 @@ test('restore requests renewed approval when only the next-occurrence warning ch
   const preview=store.preview(await readBackupFile((await createBackup(data)).file));
   assert.equal(preview.plan.retained.length,0);
   const before=storage.getItem(STORAGE_KEY);
+  await store.confirmBackup(await store.backup());
   setTime(new Date(2100,11,31,12));
   const refreshed=await store.restore(preview,approval);
   assert.equal(refreshed.reason,'date');
@@ -100,7 +101,10 @@ test('normal restore waits for approval and commits all history without resettin
   const {store,storage}=await setup(),data=seed('2026-11-09');data.history.push({id:'old',title:'架空旧履歴',due:null,completedAt:'2001-01-01T00:00:00Z'});
   const file=await createBackup(data),preview=store.preview(await readBackupFile(file.file)),before=store.raw;
   assert.equal((await store.restore(preview,{})).ok,false);assert.equal(store.raw,before);
-  const result=await store.restore(preview,approval);assert.equal(result.ok,true);assert.equal(store.state.history.length,1);assert.equal(JSON.parse(storage.getItem(META_KEY)).confirmed,null);
+  assert.equal((await store.restore(preview,approval)).reason,'restore-backup');
+  await store.confirmBackup(await store.backup());
+  const receipt=JSON.parse(storage.getItem(META_KEY)).confirmed;
+  const result=await store.restore(preview,approval);assert.equal(result.ok,true);assert.equal(store.state.history.length,1);assert.deepEqual(JSON.parse(storage.getItem(META_KEY)).confirmed,receipt);
 });
 test('normal restore and normal save compete and stale confirmation cannot win',async()=>{
   const a=await setup(),b=new ScheduleStore({storage:a.storage,locks:a.locks});await b.refresh();const preview=a.store.preview(await source());
@@ -114,15 +118,17 @@ test('same-screen changes invalidate restoration and deletion while confirming i
 });
 test('midnight changes require renewed approval when the rollover candidate differs',async()=>{
   const context=await setup(),data=seed('2026-11-09');data.items[2].repeat='daily';const preview=context.store.preview({data,exportedAt:'2026-11-09T03:00:00.000Z'}),before=context.storage.getItem(STORAGE_KEY);
+  await context.store.confirmBackup(await context.store.backup());
   context.setTime('2026-11-10T03:00:00Z');const result=await context.store.restore(preview,approval);
   assert.equal(result.reason,'date');assert.equal(context.storage.getItem(STORAGE_KEY),before);assert.equal(result.preview.plan.candidate.items[2].due,'2026-11-10');
   assert.equal((await context.store.restore(result.preview,approval)).ok,true);
 });
 test('out-of-range clock cannot partially apply restoration',async()=>{
   const context=await setup(),preview=context.store.preview(await source()),before=context.store.raw;context.setTime('2102-01-01T03:00:00Z');
+  await context.store.confirmBackup(await context.store.backup());
   assert.equal((await context.store.restore(preview,approval)).ok,false);assert.equal(context.storage.getItem(STORAGE_KEY),before);
 });
-for(const raw of ['{broken','{"version":99}', 'broken\ud800\u0000'])test('emergency recovery preserves corrupt input until final approval: variant '+raw.length,async()=>{
+for(const raw of ['{broken','broken\ud800\u0000'])test('emergency recovery preserves corrupt input until final approval: variant '+raw.length,async()=>{
   const {store,storage}=await setup({raw});assert.equal(store.status,'corrupt');assert.equal((await store.mutate(()=>{})).ok,false);
   const preview=store.preview(await source());assert.equal(preview.emergency,true);assert.equal(storage.getItem(STORAGE_KEY),raw);
   assert.equal((await store.restore(preview,{replace:true})).ok,false);assert.equal(storage.getItem(STORAGE_KEY),raw);
@@ -130,6 +136,7 @@ for(const raw of ['{broken','{"version":99}', 'broken\ud800\u0000'])test('emerge
 });
 for(const mode of ['normal','emergency'])test(mode+' restore failure leaves the complete original storage unchanged',async()=>{
   const raw=mode==='normal'?serializeState(seed('2026-11-09')):'{corrupt';const {store,storage}=await setup({raw});
+  if(mode==='normal')await store.confirmBackup(await store.backup());
   const preview=store.preview(await source());storage.failWrite=true;const result=await store.restore(preview,approval);
   assert.equal(result.ok,false);assert.equal(result.committed,false);assert.equal(storage.getItem(STORAGE_KEY),raw);
 });
@@ -207,8 +214,10 @@ test('missing data with existing metadata is not silently replaced by new sample
 });
 
 test('normal replacement with identical data does not create a first-user-change receipt',async()=>{
-  const {store,storage}=await setup();const result=await store.restore(store.preview(await source()),approval);
-  assert.equal(result.ok,true);assert.equal(storage.getItem(META_KEY),null);
+  const {store,storage}=await setup();
+  await store.confirmBackup(await store.backup());
+  const metadata=storage.getItem(META_KEY),result=await store.restore(store.preview(await source()),approval);
+  assert.equal(result.ok,true);assert.equal(storage.getItem(META_KEY),metadata);
 });
 
 test('ordinary save verification failure also blocks writes rather than reporting success',async()=>{
@@ -230,6 +239,7 @@ test('uncooperative write detected during readback is not silently rolled back o
 
 test('unchanged data on a new calendar day does not require a different restore candidate',async()=>{
   const context=await setup(),preview=context.store.preview(await source());context.setTime('2026-11-10T03:00:00Z');
+  await context.store.confirmBackup(await context.store.backup());
   assert.equal((await context.store.restore(preview,approval)).ok,true);
 });
 

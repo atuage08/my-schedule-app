@@ -24,6 +24,7 @@ try{
   const url=`http://127.0.0.1:${server.address().port}/`;
   // Explicit development-only in-memory policy; never changes release files.
   source.set('src/features.js',Buffer.from(source.get('src/features.js').toString('utf8').replace('export const NOTIFICATIONS_ENABLED=false;','export const NOTIFICATIONS_ENABLED=true;')));
+  source.set('src/app.js',Buffer.from(source.get('src/app.js').toString('utf8').replace('upgradeV4:true','upgradeV4:false')));
   source.set('src/shortcut-test.js',Buffer.from(source.get('src/shortcut-test.js').toString('utf8').replace("https://my-schedule-test.pages.dev",url.slice(0,-1))));
   source.set('src/notification-v3.js',Buffer.from(source.get('src/notification-v3.js').toString('utf8').replace('https://my-schedule-test.pages.dev',url.slice(0,-1))));
   const endpoint=await new Promise((resolveEndpoint,reject)=>{

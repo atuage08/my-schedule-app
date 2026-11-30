@@ -1,5 +1,5 @@
 // Fictional data only, isolated loopback browser profile. Never calls Shortcuts.
-import {seed,STORAGE_KEY,dateKey,addDays,nextDate} from '../../src/model.js';
+import {V4_STORAGE_KEY as STORAGE_KEY,dateKey,addDays,nextDate} from '../../src/model.js';
 import {NOTIFICATIONS_ENABLED} from '../../src/features.js';
 import {ScheduleStore} from '../../src/storage.js';
 import {checkBatchImport} from './browser-batch-import.js';
@@ -9,7 +9,6 @@ const verify=(condition,message='Basic UI check failed')=>{if(!condition)throw E
 const saved=()=>JSON.parse(localStorage.getItem(STORAGE_KEY));
 const today=dateKey();
 try{
-  if(sessionStorage.getItem('basic-step')!=='callback')localStorage.setItem(STORAGE_KEY,JSON.stringify(seed(today)));
   await import('../../src/app.js');
   await wait(()=>document.querySelector('#add'));
   if(sessionStorage.getItem('basic-step')==='callback'){
@@ -147,7 +146,7 @@ try{
     const edited=saved().items.find(item=>item.id===id);
     verify(edited.start===today+'T14:07'&&edited.end===today+'T16:42');
     document.querySelector('[data-edit="'+id+'"]').click();document.querySelector('#delete').click();await wait(()=>document.querySelector('#delete-confirm').open);verify(!document.querySelector('#delete-confirm').textContent.includes('Apple'));
-    document.querySelector('#delete-confirm button[value=delete]').click();await wait(()=>!saved().items.some(i=>i.id===id));verify(saved().version===1);verify(localStorage.getItem('my-schedule.notification-removals.v1')===null);verify(localStorage.getItem('my-schedule.pre-v3.v1')===null);
+    document.querySelector('#delete-confirm button[value=delete]').click();await wait(()=>!saved().items.some(i=>i.id===id));verify(saved().version===4);verify(localStorage.getItem('my-schedule.notification-removals.v1')===null);verify(localStorage.getItem('my-schedule.pre-v3.v1')===null);
     const series=await addEvent('架空の繰り返し予定',form=>{
       form.elements.repeat.value='weekly';
       changeValue(timeSelect('開始時（24時間）'),'12');
@@ -469,7 +468,7 @@ try{
     const taskDay='2027-01-04',oneTaskDay='2027-01-05',emptyTaskDay='2027-01-06';
     const tasks=Array.from({length:51},(_,i)=>gridTask('page-task-'+String(i).padStart(2,'0'),'架空タスク '+i,taskDay));
     const events=Array.from({length:51},(_,i)=>gridEvent('page-event-'+String(i).padStart(2,'0'),'架空予定 '+i,taskDay+'T10:00',taskDay+'T11:00'));
-    const taskData={version:1,items:[...tasks.reverse(),...events,gridTask('one-task','架空の別日タスク',oneTaskDay),
+    const taskData={...JSON.parse(beforeCalendar),items:[...tasks.reverse(),...events,gridTask('one-task','架空の別日タスク',oneTaskDay),
       gridTask('overdue-task','架空の期限超過タスク','2000-01-01')],history:[]};
     const taskRaw=JSON.stringify(taskData);
     const taskRows=()=>[...document.querySelectorAll('.selected-date-tasks [data-edit]')];
@@ -572,7 +571,7 @@ try{
     verify(saved().items.find(item=>item.id===movingTask.id).due===nextDate(today,'yearly'));
     document.querySelector('[data-view=home]').click();
     document.querySelector('#backup-open').click();const backup=document.querySelector('#backup-panel');[...backup.querySelectorAll('button')].find(b=>b.textContent==='保存済みデータのJSONを準備').click();await wait(()=>backup.textContent.includes('準備済みJSON'));verify(backup.textContent.includes('基本機能先行版は通知を送受信しません'));[...backup.querySelectorAll('button')].find(b=>b.textContent==='閉じる').click();
-    const state=saved(),protectedItem=state.items[0];state.version=3;protectedItem.notification={enabled:true,notifyAt:'2026-12-24T03:00:00.000Z'};state.notificationLink={version:1,mode:'review',legacyRemovals:[],records:[{itemId:protectedItem.id,generationId:null,operationId:null,status:'unverified',desired:{enabled:true,notifyAt:protectedItem.notification.notifyAt,title:protectedItem.title},pending:null}]};
+    const state=saved(),protectedItem=state.items[0];protectedItem.notification={enabled:true,notifyAt:'2026-12-24T03:00:00.000Z'};state.notificationLink={version:1,mode:'review',legacyRemovals:[],records:[{itemId:protectedItem.id,generationId:null,operationId:null,status:'unverified',desired:{enabled:true,notifyAt:protectedItem.notification.notifyAt,title:protectedItem.title},pending:null}]};
     const link=JSON.stringify(state.notificationLink);localStorage.setItem(STORAGE_KEY,JSON.stringify(state));window.dispatchEvent(new StorageEvent('storage',{key:STORAGE_KEY}));await wait(()=>document.querySelector('[data-edit="'+protectedItem.id+'"]')?.textContent.includes('保護中'));
     document.querySelector('[data-edit="'+protectedItem.id+'"]').click();await wait(()=>document.querySelector('#protected-close'));verify(!document.querySelector('#entry-form,#delete'));verify(document.querySelector('#editor').textContent.includes('閲覧・バックアップのみ'));document.querySelector('#protected-close').click();
     for(const key of ['my-schedule.notification-removals.v1','my-schedule.pre-v2.v1','my-schedule.pre-v3.v1'])localStorage.setItem(key,'corrupt fixture');

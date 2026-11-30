@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createBackupUI} from '../src/backup-ui.js';
 import {ScheduleStore,META_KEY,MIGRATION_KEY} from '../src/storage.js';
 import {createBackup} from '../src/backup.js';
-import {STORAGE_KEY,seed,serializeState} from '../src/model.js';
+import {STORAGE_KEY,V4_STORAGE_KEY,seed,serializeState} from '../src/model.js';
 class TextNode{nodeType=3;constructor(value){this.textContent=value;}}
 class Element{
   nodeType=1;children=[];listeners=new Map();disabled=false;checked=false;open=false;
@@ -23,15 +23,63 @@ function walk(node){return [node,...(node.children||[]).flatMap(walk)];}
 function button(root,label){const matches=walk(root).filter(n=>n.tag==='button'&&n.textContent===label);assert.equal(matches.length,1,'unique action '+label);return matches[0];}
 function input(root,id){return walk(root).find(n=>n.id===id);}
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
-async function environment(raw=serializeState(seed('2026-11-09'))){
+async function environment(raw=serializeState(seed('2026-11-09')),{upgradeV4=false}={}){
   const oldDocument=globalThis.document,shareDescriptor=Object.getOwnPropertyDescriptor(navigator,'share'),canDescriptor=Object.getOwnPropertyDescriptor(navigator,'canShare');
   const root=new Element('body');globalThis.document={body:root,createElement:tag=>new Element(tag),createTextNode:value=>new TextNode(value)};
   const data=new Map([[STORAGE_KEY,raw]]),storage={getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,value)};
   const locks={request:async(name,options,action)=>action()};
-  const store=new ScheduleStore({storage,locks,now:()=>new Date('2026-11-09T03:00:00Z')});await store.refresh();
+  const store=new ScheduleStore({storage,locks,now:()=>new Date('2026-11-09T03:00:00Z'),upgradeV4});await store.refresh();
   const ui=createBackupUI({store,onChange(){},notify(){}});ui.open();
   return {root,store,data,ui,restore(){globalThis.document=oldDocument;for(const [key,descriptor]of [['share',shareDescriptor],['canShare',canDescriptor]]){if(descriptor)Object.defineProperty(navigator,key,descriptor);else delete navigator[key];}},setShare(can,share){Object.defineProperty(navigator,'canShare',{value:can,configurable:true});Object.defineProperty(navigator,'share',{value:share,configurable:true});},async choose(file){const chooser=input(root,'backup-file');chooser.files=[file];chooser.onchange();for(let i=0;i<10;i++)await settle();}};
 }
+test('initial recovery UI requires raw export confirmation and final approval',async()=>{
+  const raw='{fictional-legacy-corruption',env=await environment(raw,{upgradeV4:true});
+  try{
+    await env.choose((await createBackup(seed('2026-11-09'))).file);
+    assert.ok(env.root.textContent.includes('初期復旧'));
+    assert.equal(input(env.root,'skip-ack'),undefined);
+    for(const id of ['replace-ack','loss-ack']){const inputNode=input(env.root,id);inputNode.checked=true;inputNode.onchange();}
+    assert.equal(button(env.root,'このバックアップで復旧する').disabled,true);
+    await button(env.root,'現在の破損データの退避ファイルを準備').click();
+    await button(env.root,'この退避ファイルを保存できました').click();
+    assert.equal(button(env.root,'このバックアップで復旧する').disabled,true);
+    for(const id of ['replace-ack','loss-ack']){const inputNode=input(env.root,id);inputNode.checked=true;inputNode.onchange();}
+    await button(env.root,'このバックアップで復旧する').click();
+    assert.equal(env.data.get(STORAGE_KEY),raw);
+    assert.equal(JSON.parse(env.data.get(V4_STORAGE_KEY)).version,4);
+  }finally{env.restore();}
+});
+test('initial recovery UI explains a missing legacy original and requires explicit approval',async()=>{
+  const env=await environment(null,{upgradeV4:true});
+  try{
+    env.data.set(META_KEY,'{"version":1,"engaged":true,"confirmed":null}');
+    await env.choose((await createBackup(seed('2026-11-09'))).file);
+    assert.ok(env.root.textContent.includes('旧キーの原文が存在しません'));
+    const submit=button(env.root,'このバックアップで復旧する');
+    assert.equal(submit.disabled,true);
+    const replace=input(env.root,'replace-ack');
+    replace.checked=true;replace.onchange();
+    assert.equal(submit.disabled,true);
+    const loss=input(env.root,'loss-ack');
+    loss.checked=true;loss.onchange();
+    await submit.click();
+    assert.equal(env.data.get(STORAGE_KEY),null);
+    assert.equal(JSON.parse(env.data.get(V4_STORAGE_KEY)).version,4);
+  }finally{env.restore();}
+});
+test('a delayed close event from the previous dialog does not clear a new restore preview',async()=>{
+  const env=await environment('{broken');
+  try{
+    const dialog=input(env.root,'backup-panel');
+    dialog.open=false;
+    env.ui.open();
+    await env.choose((await createBackup(seed('2026-11-09'))).file);
+    assert.ok(input(env.root,'replace-ack'));
+    dialog.listeners.get('close')();
+    env.ui.changed();
+    assert.ok(input(env.root,'replace-ack'));
+  }finally{env.restore();}
+});
 test('backup UI remains accessible with corrupt or unreadable data and refuses implicit restore',async()=>{
   for(const raw of ['{broken',serializeState(seed('2026-11-09'))]){
     const env=await environment(raw);
@@ -41,6 +89,26 @@ test('backup UI remains accessible with corrupt or unreadable data and refuses i
       assert.ok(env.root.textContent.includes('全完了履歴'));assert.ok(env.root.textContent.includes('マージはしません'));
     }finally{env.restore();}
   }
+});
+test('normal restore UI requires confirmation of the current backup and a separate final approval',async()=>{
+  const env=await environment(),before=env.data.get(STORAGE_KEY);
+  try{
+    const incoming=seed('2026-11-09');
+    const title='架空の置き換え先';
+    incoming.items[0].title=title;
+    await env.choose((await createBackup(incoming)).file);
+    assert.equal(input(env.root,'replace-ack').disabled,true);
+    await button(env.root,'保存済みデータのJSONを準備').click();
+    assert.equal(input(env.root,'replace-ack').disabled,true);
+    await button(env.root,'このJSONファイルを保存できました').click();
+    const approval=input(env.root,'replace-ack'),submit=button(env.root,'現在データを置き換える');
+    assert.equal(approval.disabled,false);
+    assert.equal(submit.disabled,true);
+    approval.checked=true;approval.onchange();
+    await submit.click();
+    assert.notEqual(env.data.get(STORAGE_KEY),before);
+    assert.equal(env.store.state.items[0].title,title);
+  }finally{env.restore();}
 });
 test('emergency UI requires both destructive approval and saved-or-skipped quarantine acknowledgment',async()=>{
   const env=await environment('{broken');

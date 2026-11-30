@@ -43,6 +43,7 @@ export function needsV3(before,after){
 }
 export function stageV3(before,after,legacyRemovals=[]){
   requireNotifications();
+  if(before.version===4||after.version===4)throw Error('v4では通知連携の書き込みを停止しています');
   if(before.version===3&&after.version!==3)throw Error('v3を自動降格できません');
   const previous=new Map(before.items.map(item=>[item.id,item])),next=new Map(after.items.map(item=>[item.id,item]));
   const touched=new Set();
@@ -66,7 +67,7 @@ export function stageV3(before,after,legacyRemovals=[]){
   validateLink(link);
 }
 export function suspendLink(state){
-  if(state.version!==3)return;
+  if(!state.notificationLink)return;
   state.notificationLink.mode='review';
   for(const record of state.notificationLink.records)if(record.pending)record.pending.status='suspended';
 }

@@ -6,15 +6,15 @@ import {REMOVAL_READY,REMOVAL_KEY,removalEligible,removalURL} from './notificati
 import {TEST_ORIGIN,createTestPayload,shortcutURL,eligibleEvent,savedEventURL} from './shortcut-test.js';
 import {createDom} from './dom.js';
 import {enhanceTimeFields,enhanceDateFields} from './time-controls.js';
-import {ScheduleStore,META_KEY} from './storage.js';
+import {ScheduleStore,V4_STATE_KEY} from './storage.js';
 import {createBackupUI} from './backup-ui.js';
 import {createBatchImportUI} from './batch-import-ui.js';
 import {UpgradeNotice,UPGRADE_KEY} from './upgrade-notice.js';
-import {notificationSettings,notificationFromLocal,stamp,MIN_DATE,MAX_DATE,MAX_EVENT_END,REPEATS,createCalendarSummaryRequests,validDate,deletionPlan,editEventOccurrence,clampDate,dueGroups,restore,removeItem,newId,STORAGE_KEY,dateKey,localDate,addDays,previousLocalDate,defaults,shiftEnd,validateItem,rollTasks,taskRecurrences,complete,agendaPage,eventOccurrence} from './model.js';
+import {notificationSettings,notificationFromLocal,stamp,MIN_DATE,MAX_DATE,MAX_EVENT_END,REPEATS,createCalendarSummaryRequests,validDate,deletionPlan,editEventOccurrence,clampDate,dueGroups,restore,removeItem,newId,STORAGE_KEY,dateKey,localDate,addDays,previousLocalDate,defaults,shiftEnd,validateItem,rollTasks,taskRecurrences,taskRuleMappingConflicts,complete,agendaPage,eventOccurrence} from './model.js';
 const {h,replace}=createDom(document),$=selector=>document.querySelector(selector);
 const fmt=(date,options={month:'long',day:'numeric',weekday:'short'})=>localDate(date).toLocaleDateString('ja-JP',options);
 const storage={getItem:key=>localStorage.getItem(key),setItem:(key,value)=>localStorage.setItem(key,value)};
-const store=new ScheduleStore({storage,locks:navigator.locks}),upgrade=new UpgradeNotice({storage,locks:navigator.locks});
+const store=new ScheduleStore({storage,locks:navigator.locks,upgradeV4:true}),upgrade=new UpgradeNotice({storage,locks:navigator.locks});
 let upgradeChecked=false,upgradeBusy=false,lastMutationFailed=false;
 let selected=clampDate(dateKey()),mode='week',view='home',search='',showAllHistory=false,state={version:1,items:[],history:[]},storageBlocked=true,processing=false,reminderKind='none',reminderDismissed=false,reminderSequence=0,lastSaveWarning='';
 let agendaDay,agendaItems;
@@ -66,6 +66,8 @@ function taskRow(task,recurrence){
     textButton('',{class:'checkbox','data-complete':task.id,'data-blocked-occurrence':recurrence?.blocked?'':null,'aria-label':task.title+'を完了'}),
     h('button',{class:'item-title','data-edit':task.id},h('span',{},task.title),
       due&&h('small',{class:task.due<dateKey()?'overdue':''},due),
+      recurrence?.legacyConflict&&h('small',{},'同じ期限の旧完了履歴があるため操作を停止しています'),
+      recurrence?.ruleMappingSlots&&h('small',{},'周期変更後の例外の対応先を確認できないため操作を停止しています'),
       recurrence?.due===null&&h('small',{},'対応範囲内に次回なし')),
     !task.due&&textButton(task.pinned?'◆':'◇',{class:'pin '+(task.pinned?'active':''),'data-pin':task.id,'aria-label':task.pinned?'ピンを外す':'ピン留め'}));
 }
@@ -250,7 +252,13 @@ const intro=(eyebrow,title,description)=>h('div',{class:'page-intro'},h('span',{
 function historyView(){
   const cutoff=new Date();cutoff.setDate(cutoff.getDate()-90);
   const records=state.history.filter(record=>showAllHistory||new Date(record.completedAt)>=cutoff).sort((a,b)=>b.completedAt.localeCompare(a.completedAt));
-  const rows=records.map(record=>h('div',{class:'history-row'},h('span',{},record.restoredAt?'↶':'✓'),h('div',{},record.title,h('small',{},new Date(record.completedAt).toLocaleString('ja-JP',{hour12:false})+' 完了'+(record.restoredAt?' · 完了取り消し済み':'')),!record.task&&h('small',{},'旧形式のため元タスクを特定できず復元できません')),record.task&&!record.restoredAt&&textButton('未完了に戻す',{class:'restore','data-restore':record.id})));
+  const recurrences=taskRecurrences(state);
+  const conflicts=new Set(state.items.filter(item=>recurrences.get(item.id)?.legacyConflict).map(item=>item.seriesId||item.id));
+  const mappingConflicts=taskRuleMappingConflicts(state);
+  const rows=records.map(record=>h('div',{class:'history-row'},h('span',{},record.restoredAt?'↶':'✓'),h('div',{},record.title,h('small',{},new Date(record.completedAt).toLocaleString('ja-JP',{hour12:false})+' 完了'+(record.restoredAt?' · 完了取り消し済み':'')),!record.task&&h('small',{},'旧形式のため元タスクを特定できず復元できません'),
+    conflicts.has(record.seriesId)&&h('small',{},'現行回と旧完了履歴に矛盾があるため復元を停止しています'),
+    mappingConflicts.has(record.seriesId)&&h('small',{},'周期変更後の例外の対応先を確認できないため復元を停止しています')),
+    record.task&&!record.restoredAt&&textButton('未完了に戻す',{class:'restore','data-restore':record.id,'data-blocked-occurrence':conflicts.has(record.seriesId)||mappingConflicts.has(record.seriesId)?'':null})));
   return [intro('LOOK HOW FAR YOU’VE COME','完了したタスク','完了履歴は削除期限を設けず端末内に保存します。'),hint('繰り返しの復元は、現在の未完了1件に統合し最新期限を維持します。'),h('label',{class:'history-toggle'},h('input',{type:'checkbox',id:'all-history',checked:showAllHistory}),' 90日より前の履歴も表示'),h('section',{class:'tasks'},rows.length?rows:empty((showAllHistory?'':'直近90日に')+'完了したタスクはありません'))];
 }
 function removalPanel(){
@@ -295,7 +303,13 @@ function render(){
   const itemsById=new Map(state.items.map(item=>[item.id,item]));
   const entry=$('#editor')?.entrySession;
   const waitingForRead=entry?.usedImport&&(calendarRefreshes>0||editorReadFailed);
-  document.querySelectorAll('#add,[data-complete],[data-restore],[data-pin],[data-edit],#entry-form .save,#delete,#batch-open').forEach(node=>{node.disabled=processing||storageBlocked||(waitingForRead&&node.closest('#entry-form'))||node.dataset?.blockedOccurrence!==undefined||!!((node.dataset?.complete||node.dataset?.pin)&&isProtectedItem(state,itemsById.get(node.dataset.complete||node.dataset.pin)));});
+  const canReadLegacy=storageBlocked&&store.status==='migration-required';
+  document.querySelectorAll('#add,[data-complete],[data-restore],[data-pin],[data-edit],#entry-form .save,#delete,#batch-open').forEach(node=>{
+    const readOnlyDetail=canReadLegacy&&node.dataset?.edit!==undefined;
+    const itemId=node.dataset?.complete||node.dataset?.pin;
+    node.disabled=processing||(storageBlocked&&!readOnlyDetail)||(waitingForRead&&node.closest('#entry-form'))||
+      node.dataset?.blockedOccurrence!==undefined||!!(itemId&&isProtectedItem(state,itemsById.get(itemId)));
+  });
   if(focusedCalendar)focusCalendarControl(focusedCalendar);
 }
 function bind(){
@@ -331,6 +345,7 @@ function bind(){
   if($('#all-history'))$('#all-history').onchange=event=>{showAllHistory=event.target.checked;render();};
 }
 function openEditor(original=null,occurrence=null){
+  if(storageBlocked&&(!original||store.status!=='migration-required'))return;
   let entryBase=store.token();
   const dialog=$('#editor');
   const session={isNew:!original,usedImport:false,rebase(){entryBase=store.token();}};
@@ -344,12 +359,21 @@ function openEditor(original=null,occurrence=null){
     const item=items.find(item=>item.id===original.id);
     if(!item||item.type!==original.type||(hasOccurrence&&!eventOccurrence(item,occurrence)))throw Error(missingTarget);
   };
-  if(isProtectedItem(state,original)){
-    replace(dialog,h('div',{class:'backup-body'},h('h2',{},original.title),h('p',{},original.type==='event'?original.start+' 〜 '+original.end:original.due||'期限なし'),h('p',{role:'status'},PROTECTED_ITEM_MESSAGE),h('p',{},'バックアップ・復元から通知情報を含めて書き出せます。Apple側の状態との一致は確認していません。'),h('button',{type:'button',id:'protected-close',class:'action-card'},'閉じる')));
+  const recurrence=original?.type==='task'?taskRecurrences(state).get(original.id):null;
+  const protectedItem=isProtectedItem(state,original);
+  if(store.status==='migration-required'||protectedItem||recurrence?.legacyConflict||recurrence?.ruleMappingSlots){
+    const dates=current||original;
+    const when=original.type==='task'?original.due||'期限なし':original.allDay?'終日 '+dates.start.slice(0,10)+' 〜 '+previousLocalDate(dates.end.slice(0,10)):dates.start+' 〜 '+dates.end;
+    replace(dialog,h('div',{class:'backup-body'},h('h2',{},original.title),h('p',{},when),h('p',{},REPEATS[original.repeat]),
+      store.status==='migration-required'&&h('p',{role:'status'},'保存形式の移行が完了していないため、閲覧のみできます。'),
+      recurrence?.legacyConflict&&h('p',{role:'status'},'同じ系列・期限の旧完了履歴があります。発生回を特定できないため、タスクと履歴を保持して操作を停止しています。'),
+      recurrence?.ruleMappingSlots&&h('p',{role:'status'},`系列「${original.seriesId||original.id}」の発生回 ${recurrence.ruleMappingSlots.join('、')} は、周期変更後の例外の対応先を確認できないため操作を停止しています。`),
+      protectedItem&&h('p',{role:'status'},PROTECTED_ITEM_MESSAGE),
+      h('button',{type:'button',id:'protected-close',class:'action-card'},'閉じる')));
     $('#protected-close').onclick=()=>dialog.close();dialog.showModal();return;
   }
   let type=original?.type||'event';
-  const noNext=original?.type==='task'&&original.repeat!=='none'&&taskRecurrences(state).get(original.id)?.due===null;
+  const noNext=original?.type==='task'&&original.repeat!=='none'&&recurrence?.due===null;
   const data=original?structuredClone(original):{id:newId(),title:'',...defaults(selected),allDay:false,due:null,pinned:false,repeat:'none',excluded:[]};
   if(current){data.start=current.start;data.end=current.end;}
   function draw(){
@@ -508,7 +532,11 @@ window.addEventListener('focus',()=>{
   if(calendarTimeZone!==new Intl.DateTimeFormat().resolvedOptions().timeZone)updateCalendar();
   batchImport.changed();
 });
-window.addEventListener('storage',event=>{if(event.key===UPGRADE_KEY){upgrade.refresh();render();}else if(event.key===null||event.key===STORAGE_KEY||event.key===META_KEY||event.key===REMOVAL_KEY)refreshAndRoll();});
+window.addEventListener('storage',event=>{
+  if(event.key===UPGRADE_KEY){upgrade.refresh();render();}
+  else if(event.key===null||event.key===store.dataKey||event.key===store.metaKey||event.key===REMOVAL_KEY||
+    store.upgradeV4&&(event.key===V4_STATE_KEY||event.key===STORAGE_KEY&&store.readKey===STORAGE_KEY))refreshAndRoll();
+});
 render();
 const bootResult=await bootNotificationStore(store,()=>window.location.hash);
 calendarBooting=false;

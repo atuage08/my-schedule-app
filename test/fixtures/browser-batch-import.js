@@ -1,4 +1,4 @@
-import {STORAGE_KEY,addDays} from '../../src/model.js';
+import {V4_STORAGE_KEY as STORAGE_KEY,addDays} from '../../src/model.js';
 
 const task=(title,due=null,repeat='none')=>({type:'task',title,due,repeat});
 const event=(title,start,end)=>({type:'event',title,allDay:false,start,end,repeat:'none'});
@@ -216,7 +216,7 @@ export async function checkBatchImport({verify,wait,today}){
     draft.requestSubmit();await wait(()=>!$('#editor').open);
     const afterDraft=saved(),addedDraft=afterDraft.items.at(-1);
     verify(addedDraft.title===beforeDraft[0]&&addedDraft.start===beforeDraft[1]&&addedDraft.end===beforeDraft[2]);
-    verify(JSON.stringify(afterDraft)===JSON.stringify({...remote,items:[...remote.items,addedDraft]}));
+    verify(afterDraft.saveRevision!==remote.saveRevision&&JSON.stringify(afterDraft)===JSON.stringify({...remote,saveRevision:afterDraft.saveRevision,items:[...remote.items,addedDraft]}));
 
     for(const scenario of ['close','failure','edit']){
       document.body.dataset.phase2Step='batch parent storage refresh '+scenario;
@@ -324,7 +324,7 @@ export async function checkBatchImport({verify,wait,today}){
     await wait(()=>stage('done'));
     const after=saved();
     const added=after.items.slice(external.items.length);
-    verify(added.length===6&&JSON.stringify(after)===JSON.stringify({...external,items:[...external.items,...added]}));
+    verify(added.length===6&&after.saveRevision!==external.saveRevision&&JSON.stringify(after)===JSON.stringify({...external,saveRevision:after.saveRevision,items:[...external.items,...added]}));
     verify(added.every(item=>!Object.hasOwn(item,'notification')));
     const fields=item=>[item.title,item.type,item.repeat,item.due??null,item.start??null,item.end??null,item.allDay??null];
     verify(JSON.stringify(added.map(fields))===JSON.stringify([
