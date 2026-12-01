@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createBackupUI} from '../src/backup-ui.js';
-import {ScheduleStore,META_KEY,MIGRATION_KEY} from '../src/storage.js';
+import {ScheduleStore,META_KEY,MIGRATION_KEY,V4_STATE_KEY} from '../src/storage.js';
 import {createBackup} from '../src/backup.js';
-import {STORAGE_KEY,V4_STORAGE_KEY,seed,serializeState} from '../src/model.js';
+import {STORAGE_KEY,V4_STORAGE_KEY,seed,serializeState,dateKey,addDays} from '../src/model.js';
 class TextNode{nodeType=3;constructor(value){this.textContent=value;}}
 class Element{
   nodeType=1;children=[];listeners=new Map();disabled=false;checked=false;open=false;
@@ -108,6 +108,48 @@ test('normal restore UI requires confirmation of the current backup and a separa
     await submit.click();
     assert.notEqual(env.data.get(STORAGE_KEY),before);
     assert.equal(env.store.state.items[0].title,title);
+  }finally{env.restore();}
+});
+test('normal v4 restore shows both the next tracked deadline and occurrence number before approval',async()=>{
+  const env=await environment(null,{upgradeV4:true});
+  try{
+    const day=dateKey(env.store.now()),due=addDays(day,-3);
+    const task={id:'fictional-restore-series',type:'task',title:'架空の復元対象',due,repeat:'daily',pinned:false,excluded:[]};
+    const incoming={version:4,saveGeneration:'fictional-save',saveRevision:'fictional-revision',items:[task],history:[],taskSeries:[
+      {seriesId:task.id,itemId:task.id,currentSlot:0,exceptions:[],rules:[
+        {fromSlot:0,base:due,repeat:'daily',anchorDay:Number(due.slice(8)),anchorMonth:Number(due.slice(5,7)),generation:'fictional-rule'}
+      ]}
+    ]};
+    env.data.set(V4_STORAGE_KEY,serializeState({...incoming,items:[],taskSeries:[]}));
+    env.data.set(V4_STATE_KEY,'{"version":1,"phase":"active"}');
+    await env.store.refresh();env.ui.changed();
+    await env.choose((await createBackup(incoming)).file);
+    assert.ok(env.root.textContent.includes(due+' → '+day));
+    assert.ok(env.root.textContent.includes('発生番号 0 → 3'));
+    assert.equal(button(env.root,'現在データを置き換える').disabled,true);
+    assert.deepEqual(env.store.state.items,[]);
+  }finally{env.restore();}
+});
+test('a detached restore button cannot approve a newly prepared candidate',async()=>{
+  const env=await environment(),rawBefore=env.data.get(STORAGE_KEY);
+  try{
+    const incoming=seed('2026-11-09');
+    incoming.items[0].title='架空の最初の候補';
+    await env.choose((await createBackup(incoming)).file);
+    await button(env.root,'保存済みデータのJSONを準備').click();
+    await button(env.root,'このJSONファイルを保存できました').click();
+    const approve=input(env.root,'replace-ack');
+    approve.checked=true;approve.onchange();
+    const oldSubmit=button(env.root,'現在データを置き換える');
+    assert.equal(oldSubmit.disabled,false);
+    incoming.items[0].title='架空の次の候補';
+    await env.choose((await createBackup(incoming)).file);
+    await oldSubmit.click();
+    assert.equal(env.data.get(STORAGE_KEY),rawBefore);
+    const latest=input(env.root,'replace-ack');
+    latest.checked=true;latest.onchange();
+    await button(env.root,'現在データを置き換える').click();
+    assert.equal(env.store.state.items[0].title,'架空の次の候補');
   }finally{env.restore();}
 });
 test('emergency UI requires both destructive approval and saved-or-skipped quarantine acknowledgment',async()=>{

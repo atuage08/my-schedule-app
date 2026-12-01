@@ -8,6 +8,7 @@ export const MAX_EVENT_END = '2101-01-01T00:00';
 export const LIMITS = Object.freeze({ items: 1000, history: 10000, excluded: 512, totalExcluded: 4096, storageChars: 2000000, eventDays: 366 });
 export const STATE_VERSIONS = Object.freeze([1,2,3,4]);
 export const REPEATS = Object.freeze({ none: '繰り返さない', daily: '毎日', weekly: '毎週', biweekly: '2週間ごと', monthly: '毎月', yearly: '毎年' });
+export const TASK_REPEATS = Object.freeze({...REPEATS,'month-end':'毎月末'});
 const DAY = 86400000;
 const DAY_STEPS = {daily:1, weekly:7, biweekly:14};
 const pad = n => String(n).padStart(2, '0');
@@ -53,6 +54,12 @@ export function shiftEnd(oldStart, oldEnd, newStart) {
   return stamp(new Date(new Date(newStart).getTime()+new Date(oldEnd).getTime()-new Date(oldStart).getTime()));
 }
 function checkRepeat(repeat) { if (!Object.hasOwn(REPEATS, repeat)) throw Error('繰り返しの形式が不正です'); }
+function checkTaskRepeat(repeat,base) {
+  if(repeat!=='month-end'){checkRepeat(repeat);return;}
+  if(!validDate(base)||Number(base.slice(8))!==monthLastDay(Number(base.slice(0,4)),Number(base.slice(5,7))))
+    throw Error('毎月末の期限には月末日を指定してください');
+}
+const monthLastDay=(year,month)=>new Date(Date.UTC(year,month,0)).getUTCDate();
 function anchors(day, month) {
   if (!Number.isInteger(day) || day < 1 || day > 31 || !Number.isInteger(month) || month < 1 || month > 12) throw Error('繰り返し基準日が不正です');
 }
@@ -65,23 +72,24 @@ function recurrenceDate(base, repeat, index, day, month, baseDay=calendarOrdinal
   if (step) result = calendarDate(baseDay + index * step);
   else if (repeat === 'none') result = index === 0 ? base : null;
   else {
-    const total = Number(base.slice(0,4))*12 + Number(base.slice(5,7))-1 + (repeat === 'monthly' ? index : index*12);
+    const total = Number(base.slice(0,4))*12 + Number(base.slice(5,7))-1 + (repeat === 'yearly' ? index*12 : index);
     const year = Math.floor(total/12), m = repeat === 'yearly' ? month-1 : total%12;
     if (year > 2100) return null;
-    result = `${year}-${pad(m+1)}-${pad(Math.min(day, new Date(Date.UTC(year,m+1,0)).getUTCDate()))}`;
+    const last=monthLastDay(year,m+1);
+    result = `${year}-${pad(m+1)}-${pad(repeat==='month-end'?last:Math.min(day,last))}`;
   }
   return result && result<=MAX_DATE ? result : null;
 }
 function indexNear(base, target, repeat) {
   const step = DAY_STEPS[repeat];
   if (step) return Math.max(0, Math.floor((calendarOrdinal(target)-calendarOrdinal(base))/step));
-  if (repeat === 'monthly') return Math.max(0, (Number(target.slice(0,4))-Number(base.slice(0,4)))*12+Number(target.slice(5,7))-Number(base.slice(5,7)));
+  if (repeat === 'monthly'||repeat==='month-end') return Math.max(0, (Number(target.slice(0,4))-Number(base.slice(0,4)))*12+Number(target.slice(5,7))-Number(base.slice(5,7)));
   if (repeat === 'yearly') return Math.max(0, Number(target.slice(0,4))-Number(base.slice(0,4)));
   return 0;
 }
 export function nextDate(key, repeat, anchorDay = Number(key?.slice(8)), anchorMonth = Number(key?.slice(5,7))) {
   if (!validDate(key)) throw Error('日付は2000〜2100年で指定してください');
-  checkRepeat(repeat); anchors(anchorDay, anchorMonth);
+  checkTaskRepeat(repeat,key); anchors(anchorDay, anchorMonth);
   return repeat === 'none' ? null : nextTaskSlot(key,repeat,1,anchorDay,anchorMonth);
 }
 function nextTaskSlot(base,repeat,index,day,month,accept=()=>true){
@@ -105,7 +113,7 @@ export function validateItem(x) {
   if ([x.start,x.end].some(value=>value!==undefined&&(typeof value!=='string'||value.length>16))) throw Error('日時の形式が不正です');
   if ((x.due!==undefined&&x.due!==null&&!validDate(x.due)) || (x.pinned!==undefined&&typeof x.pinned!=='boolean') || (x.allDay!==undefined&&typeof x.allDay!=='boolean')) throw Error('項目の補助データが不正です');
   if (!['event','task'].includes(x.type)) throw Error('項目の形式が不正です');
-  checkRepeat(x.repeat);
+  if(x.type==='task')checkTaskRepeat(x.repeat,x.due);else checkRepeat(x.repeat);
   if (!Array.isArray(x.excluded) || x.excluded.length > LIMITS.excluded || x.excluded.some(d=>!validDate(d)) || new Set(x.excluded).size !== x.excluded.length) throw Error('除外日が不正または多すぎます');
   if (x.type === 'event') {
     if (!validStamp(x.start) || !validDate(x.start.slice(0,10)) || !validStamp(x.end) || x.end > MAX_EVENT_END || x.end <= x.start || typeof x.allDay !== 'boolean') throw Error('開始・終了日時を2000〜2100年の範囲で指定してください');
@@ -153,6 +161,8 @@ export function validateState(s) {
   if(s.version===4)fields.push('saveGeneration','saveRevision','taskSeries');
   knownKeys(s,fields);
   if(s.version===3||Object.hasOwn(s,'notificationLink'))validateLink(s.notificationLink);
+  if(s.version<4&&(s.items.some(item=>item?.repeat==='month-end')||s.history.some(entry=>entry?.task?.repeat==='month-end')))
+    throw Error('毎月末のタスクには保存形式v4が必要です');
   s.items.forEach(validateItem);
 
   if(s.version===1&&s.items.some(item=>Object.hasOwn(item,'notification')))throw Error('通知設定には保存形式v2が必要です');
@@ -172,7 +182,7 @@ export function validateState(s) {
     if (!h || !idValid(h.id) || ids.has(h.id) || typeof h.title !== 'string' || !h.title.trim() || h.title.length > 160 || typeof h.completedAt !== 'string' || h.completedAt.length > 32 || !Number.isFinite(Date.parse(h.completedAt)) || (h.due !== null && !validDate(h.due))) throw Error('完了履歴が不正です');
     ids.add(h.id);
     const fields=['id','title','due','completedAt','sourceId','seriesId','task','restoredAt'];
-    if(s.version===4)fields.push('occurrence','restoredItemId');
+    if(s.version===4)fields.push('occurrence','restoredItemId','ruleGeneration');
     knownKeys(h,fields);
     if(h.task===undefined&&(h.sourceId!==undefined||h.seriesId!==undefined||h.restoredAt!==undefined))throw Error('履歴の復元情報が不足しています');
     if (h.task !== undefined) {
@@ -195,12 +205,14 @@ function validateTaskSeries(state,items){
   const invalid=()=>{throw Error('繰り返しタスクの発生回・関連情報が不正です');};
   if(!idValid(state.saveGeneration)||!idValid(state.saveRevision)||!Array.isArray(state.taskSeries)||state.taskSeries.length>LIMITS.items)invalid();
   const activeSeries=new Map(state.items.filter(item=>item.type==='task'&&item.repeat!=='none').map(item=>[item.seriesId||item.id,item.id]));
-  const series=new Map(),detached=new Set(),restored=new Set();
+  const completedDetached=new Set(state.history.filter(h=>h.task?.repeat==='none').map(h=>h.sourceId));
+  const series=new Map(),detached=new Set(),restored=new Set(),exhaustedIds=new Set();
   let size=0;
   for(const entry of state.taskSeries){
     const fields=['seriesId','itemId','currentSlot','rules','exceptions'];
     const hasRetiredRules=entry&&Object.hasOwn(entry,'retiredRules');
     if(hasRetiredRules)fields.push('retiredRules');
+    if(entry&&Object.hasOwn(entry,'exhaustedTask'))fields.push('exhaustedTask');
     if(!record(entry,fields)||!idValid(entry.seriesId)||series.has(entry.seriesId)||
       !Array.isArray(entry.rules)||!entry.rules.length||!Array.isArray(entry.exceptions)||
       hasRetiredRules&&!Array.isArray(entry.retiredRules))invalid();
@@ -213,7 +225,7 @@ function validateTaskSeries(state,items){
     const dateForRule=(rule,slot)=>recurrenceDate(rule.base,rule.repeat,slot-rule.fromSlot,rule.anchorDay,rule.anchorMonth);
     const validateRule=rule=>{
       if(!record(rule,['fromSlot','base','repeat','anchorDay','anchorMonth','generation'])||!validSlot(rule.fromSlot)||
-        !validDate(rule.base)||!Object.hasOwn(REPEATS,rule.repeat)||rule.repeat==='none'||!idValid(rule.generation)||
+        !validDate(rule.base)||!Object.hasOwn(TASK_REPEATS,rule.repeat)||rule.repeat==='none'||!idValid(rule.generation)||
         generations.has(rule.generation)||retiredGenerations.has(rule.generation))invalid();
       anchors(rule.anchorDay,rule.anchorMonth);
       if(dateForRule(rule,rule.fromSlot)!==rule.base)invalid();
@@ -246,11 +258,22 @@ function validateTaskSeries(state,items){
     }else if(!item||item.type!=='task'||item.repeat==='none'||(item.seriesId||item.id)!==entry.seriesId||
       slotDate(entry.currentSlot)!==item.due||item.excluded.includes(item.due)||
       ruleAt(entry.currentSlot).repeat!==item.repeat)invalid();
+    if(Object.hasOwn(entry,'exhaustedTask')){
+      const task=entry.exhaustedTask;
+      validateItem(task);
+      if(entry.itemId!==null||task.type!=='task'||task.repeat==='none'||(task.seriesId||task.id)!==entry.seriesId||
+        items.has(task.id)||exhaustedIds.has(task.id)||!entry.rules.some(rule=>{
+          const slot=rule.fromSlot+indexNear(rule.base,task.due,rule.repeat);
+          return ruleAt(slot)===rule&&rule.repeat===task.repeat&&dateForRule(rule,slot)===task.due;
+        }))invalid();
+      exhaustedIds.add(task.id);
+    }
     const occupied=new Set();
     for(const exception of entry.exceptions){
       const fields=['slotNo','kind','originalDue','taskId'];
       const hasOriginalRule=exception&&Object.hasOwn(exception,'originalRuleGeneration');
       if(hasOriginalRule)fields.push('originalRuleGeneration');
+      if(exception&&Object.hasOwn(exception,'detachedState'))fields.push('detachedState');
       if(!record(exception,fields)||!['deleted','detached'].includes(exception.kind)||
         occupied.has(exception.slotNo)||exception.slotNo===entry.currentSlot||!validDate(exception.originalDue))invalid();
       const effectiveDate=slotDate(exception.slotNo);
@@ -260,21 +283,33 @@ function validateTaskSeries(state,items){
       }else if(effectiveDate!==exception.originalDue)invalid();
       if(exception.taskId!==null){
         const target=items.get(exception.taskId);
-        if(exception.kind!=='detached'||!idValid(exception.taskId)||detached.has(exception.taskId)||
-          !target||target.type!=='task'||target.repeat!=='none')invalid();
+        if(exception.kind!=='detached'||!idValid(exception.taskId)||detached.has(exception.taskId))invalid();
+        if(Object.hasOwn(exception,'detachedState')){
+          if(target||!['deleted','completed'].includes(exception.detachedState)||
+            (exception.detachedState==='completed')!==completedDetached.has(exception.taskId))invalid();
+        }else if(!target||target.type!=='task'||target.repeat!=='none')invalid();
         detached.add(exception.taskId);
-      }
+      }else if(Object.hasOwn(exception,'detachedState'))invalid();
       occupied.add(exception.slotNo);
     }
-    series.set(entry.seriesId,{entry,slotDate,occupied});
+    series.set(entry.seriesId,{entry,slotDate,occupied,ruleDate(generation,slot){
+      const rule=generations.get(generation)??retiredGenerations.get(generation);
+      return rule?{due:dateForRule(rule,slot),repeat:rule.repeat}:null;
+    }});
   }
   for(const history of state.history){
+    const hasGeneration=Object.hasOwn(history,'ruleGeneration');
+    if(hasGeneration&&!Object.hasOwn(history,'occurrence'))invalid();
     if(Object.hasOwn(history,'occurrence')){
       const ref=history.occurrence,seriesEntry=series.get(ref?.seriesId);
       if(!record(ref,['seriesId','slotNo'])||!seriesEntry||ref.seriesId!==history.seriesId||
-        !history.task||history.task.repeat==='none'||seriesEntry.slotDate(ref.slotNo)!==history.due||
+        !validSlot(ref.slotNo)||!history.task||history.task.repeat==='none'||
         seriesEntry.entry.currentSlot===ref.slotNo||seriesEntry.occupied.has(ref.slotNo)||
         Object.hasOwn(history,'restoredAt')!==Object.hasOwn(history,'restoredItemId'))invalid();
+      if(hasGeneration){
+        const rule=seriesEntry.ruleDate(history.ruleGeneration,ref.slotNo);
+        if(!rule||rule.due!==history.due||rule.repeat!==history.task.repeat)invalid();
+      }else if(seriesEntry.slotDate(ref.slotNo)!==history.due)invalid();
       seriesEntry.occupied.add(ref.slotNo);
     }
     if(Object.hasOwn(history,'restoredItemId')){
@@ -340,15 +375,16 @@ function taskRuleMappingError(seriesId,slotNo){
   return Object.assign(Error(`系列「${seriesId}」の発生回 ${slotNo} は、周期変更後の対応先を確認してください`),
     {code:'task-rule-mapping',seriesId,slotNo});
 }
-export function assertTaskRuleMappings(candidate,previous){
+export function assertTaskRuleMappings(candidate,previous,seriesScope){
   validateState(candidate);
   for(const [seriesId,[slotNo]] of taskRuleMappingConflicts(candidate)){
+    if(seriesScope!==undefined&&seriesId!==seriesScope)continue;
     throw taskRuleMappingError(seriesId,slotNo);
   }
   if(!previous)return;
   const nextSeries=new Map(candidate.taskSeries?.map(entry=>[entry.seriesId,entry]));
   for(const prior of previous.taskSeries??[]){
-    if(!prior.exceptions.length)continue;
+    if(!prior.exceptions.length||seriesScope!==undefined&&prior.seriesId!==seriesScope)continue;
     const {seriesId}=prior,next=nextSeries.get(seriesId);
     if(!next)throw taskRuleMappingError(seriesId,prior.exceptions[0].slotNo);
     if(JSON.stringify(prior.rules)===JSON.stringify(next.rules)&&
@@ -386,9 +422,13 @@ export function assertV4Mutation(before,after){
   if(JSON.stringify(before.items.filter(protectedItem))!==JSON.stringify(after.items.filter(protectedItem))||
     JSON.stringify(before.history.filter(protectedHistory))!==JSON.stringify(after.history.filter(protectedHistory)))fail();
 }
+function retainsCompletion(history){
+  // The legacy in-series undo and the independent v4 undo have different effects.
+  return !history.restoredAt||history.restoredItemId!==undefined;
+}
 function completedTaskDates(state) {
   const completed=new Map();
-  for(const h of state.history) if(h.task&&h.task.repeat!=='none'&&!h.restoredAt){
+  for(const h of state.history) if(h.task&&h.task.repeat!=='none'&&retainsCompletion(h)){
     if(!completed.has(h.seriesId))completed.set(h.seriesId,new Set());
     completed.get(h.seriesId).add(h.due);
   }
@@ -400,7 +440,7 @@ export function legacyOccurrenceConflicts(state){
   const dates=new Map();
   if(!tracked.size)return dates;
   for(const h of state.history){
-    if(!h.occurrence&&h.task&&h.task.repeat!=='none'&&!h.restoredAt&&tracked.has(h.seriesId)){
+    if(!h.occurrence&&h.task&&h.task.repeat!=='none'&&retainsCompletion(h)&&tracked.has(h.seriesId)){
       if(!dates.has(h.seriesId))dates.set(h.seriesId,new Set());
       dates.get(h.seriesId).add(h.due);
     }
@@ -429,6 +469,332 @@ export function taskRecurrences(state, today = dateKey()) {
     });
   }
   return results;
+}
+export function* virtualTaskOccurrences(state,first,last,onlySeries) {
+  if(!validDate(first)||!validDate(last)||first>last)throw Error('発生回の表示範囲が不正です');
+  if(state.version!==4)return;
+  const trackedIds=new Set(state.taskSeries.map(entry=>entry.seriesId));
+  const planned=[...state.taskSeries];
+  for(const item of state.items){
+    const seriesId=item.seriesId||item.id;
+    if(item.type!=='task'||item.repeat==='none'||trackedIds.has(seriesId)||onlySeries!==undefined&&onlySeries!==seriesId)continue;
+    const draft=currentTaskSeries(item,null);
+    if(draft)planned.push(draft);
+  }
+  if(!planned.length)return;
+  const items=new Map(state.items.map(item=>[item.id,item]));
+  const consumed=new Map();
+  for(const {occurrence} of state.history){
+    if(!occurrence)continue;
+    if(!consumed.has(occurrence.seriesId))consumed.set(occurrence.seriesId,new Set());
+    consumed.get(occurrence.seriesId).add(occurrence.slotNo);
+  }
+  const legacy=legacyOccurrenceConflicts({...state,taskSeries:planned}),mappings=taskRuleMappingConflicts(state);
+  for(const {seriesId,itemId,currentSlot,rules,exceptions} of planned){
+    if(itemId===null||onlySeries!==undefined&&onlySeries!==seriesId)continue;
+    const item=items.get(itemId),excluded=new Set(item.excluded);
+    const exceptionsBySlot=new Set(exceptions.map(exception=>exception.slotNo));
+    const historyBySlot=consumed.get(seriesId),legacyDates=legacy.get(seriesId);
+    const blocked=mappings.has(seriesId)||legacyDates?.has(item.due)===true;
+    for(const [index,rule] of rules.entries()){
+      const end=rules[index+1]?.fromSlot??Infinity;
+      const start=Math.max(currentSlot+1,rule.fromSlot+indexNear(rule.base,first,rule.repeat));
+      const baseDay=calendarOrdinal(rule.base);
+      for(let slotNo=start;slotNo<end;slotNo++){
+        const due=recurrenceDate(rule.base,rule.repeat,slotNo-rule.fromSlot,rule.anchorDay,rule.anchorMonth,baseDay);
+        if(due===null||due>last)break;
+        if(due<first||!validDate(due)||excluded.has(due)||exceptionsBySlot.has(slotNo)||historyBySlot?.has(slotNo))continue;
+        yield {seriesId,itemId,slotNo,due,ruleGeneration:rule.generation,blocked:blocked||legacyDates?.has(due)===true};
+      }
+    }
+  }
+}
+function occurrenceAt(series,slotNo){
+  if(!validSlot(slotNo))return null;
+  const rule=taskRuleAt(series.rules,slotNo);
+  const due=rule&&recurrenceDate(rule.base,rule.repeat,slotNo-rule.fromSlot,rule.anchorDay,rule.anchorMonth);
+  return validDate(due)?{due,rule}:null;
+}
+export function taskOccurrenceDate(series,slotNo){return occurrenceAt(series,slotNo)?.due??null;}
+export function taskOccurrenceHorizon(due){
+  if(!validDate(due))throw Error('現行回の期限が不正です');
+  const [year,month,day]=due.split('-').map(Number);
+  const end=new Date(Date.UTC(year,month+2,1));
+  const targetYear=end.getUTCFullYear(),targetMonth=end.getUTCMonth()+1;
+  const limit=clampDate(`${targetYear}-${pad(targetMonth)}-${pad(Math.min(day,monthLastDay(targetYear,targetMonth)))}`);
+  let last=calendarOrdinal(limit);
+  while(!validDate(calendarDate(last)))last--;
+  return calendarDate(last);
+}
+function setTaskOccurrence(state,series,task,occurrence){
+  if(!occurrence){
+    state.items=state.items.filter(item=>item.id!==task.id);
+    series.exhaustedTask=task;
+    series.itemId=null;
+    series.currentSlot=null;
+    return;
+  }
+  if(series.itemId===null)state.items.push(task);
+  delete series.exhaustedTask;
+  series.itemId=task.id;
+  series.currentSlot=occurrence.slotNo;
+  task.due=occurrence.due;
+  task.repeat=occurrence.rule.repeat;
+  task.anchorDay=occurrence.rule.anchorDay;
+  task.anchorMonth=occurrence.rule.anchorMonth;
+}
+function advanceTaskOccurrence(state,series,task,first,{rollover=false}={}){
+  const next=virtualTaskOccurrences(state,first,MAX_DATE,series.seriesId);
+  for(const occurrence of next){
+    if(occurrence.blocked){
+      if(rollover)return;
+      throw Error('旧完了履歴または規則との対応を確認してください');
+    }
+    setTaskOccurrence(state,series,task,{...occurrence,rule:taskRuleAt(series.rules,occurrence.slotNo)});
+    return;
+  }
+  if(!rollover)setTaskOccurrence(state,series,task,null);
+}
+function taskOccurrenceTarget(state,command){
+  let series=state.taskSeries.find(entry=>entry.seriesId===command.seriesId);
+  if(!series){
+    const legacy=state.items.find(item=>item.type==='task'&&item.repeat!=='none'&&(item.seriesId||item.id)===command.seriesId);
+    if(legacy)series=trackCurrentTask(state,legacy);
+  }
+  const task=series&&(state.items.find(item=>item.id===series.itemId)??series.exhaustedTask);
+  const occurrence=series&&occurrenceAt(series,command.slotNo);
+  if(!task||!occurrence||occurrence.due!==command.due)throw Error('対象の発生回を確認できません');
+  const old=legacyOccurrenceConflicts(state).get(series.seriesId);
+  if(old?.has(task.due)||old?.has(occurrence.due)||taskRuleMappingConflicts(state).has(series.seriesId))
+    throw Error('旧完了履歴または規則との対応を確認してください');
+  return {series,task,occurrence};
+}
+export function taskOperationContext(now=new Date()){
+  return {day:dateKey(now),zone:new Intl.DateTimeFormat().resolvedOptions().timeZone};
+}
+function detachedTaskException(state,id){
+  return state.taskSeries.flatMap(series=>series.exceptions).find(exception=>exception.kind==='detached'&&exception.taskId===id);
+}
+function checkTaskDuplicate(state,title,due,currentId,origin,decision){
+  const items=new Map(state.items.map(item=>[item.id,item]));
+  const seriesById=new Map(state.taskSeries.map(series=>[series.seriesId,series]));
+  const detached=new Map();
+  for(const series of state.taskSeries)for(const exception of series.exceptions){
+    if(exception.taskId!==null)detached.set(exception.taskId,{seriesId:series.seriesId,slotNo:exception.slotNo,
+      title:(items.get(series.itemId)??series.exhaustedTask)?.title,due:exception.originalDue});
+  }
+  const duplicates=state.items.filter(item=>item.id!==currentId&&item.type==='task'&&item.title===title&&item.due===due)
+    .map(item=>{
+      if(item.repeat==='none'){
+        const origin=detached.get(item.id);
+        return {kind:origin?'detached':'task',title,due,itemId:item.id,origin};
+      }
+      const seriesId=item.seriesId||item.id;
+      return {kind:'current',title,due,seriesId,slotNo:seriesById.get(seriesId)?.currentSlot??0};
+    });
+  for(const {seriesId,itemId,slotNo} of virtualTaskOccurrences(state,due,due)){
+    if((seriesId!==origin?.seriesId||slotNo!==origin?.slotNo)&&items.get(itemId).title===title)
+      duplicates.push({kind:'virtual',title,due,seriesId,slotNo});
+  }
+  if(decision?.remove){
+    const selected=duplicates.find(target=>target.due===decision.remove.due&&target.seriesId===decision.remove.seriesId&&
+      target.slotNo===decision.remove.slotNo&&target.itemId===decision.remove.itemId);
+    if(!selected)throw Error('削除する重複タスクを確認できません。重複を確認し直してください');
+    return selected;
+  }
+  if(duplicates.length&&decision!=='keep'){
+    throw Object.assign(Error('同じ名称・期限のタスクがあります。重複を確認してください'),{code:'task-duplicate',duplicates});
+  }
+}
+function removeTaskDuplicate(state,selected,now){
+  if(!selected)return;
+  if(selected.seriesId){
+    const {seriesId,slotNo,due}=selected;
+    applyTaskOccurrenceOperation(state,{kind:'omit',seriesId,slotNo,due},now);
+    return;
+  }
+  const exception=detachedTaskException(state,selected.itemId);
+  if(exception)exception.detachedState='deleted';
+  state.items=state.items.filter(item=>item.id!==selected.itemId);
+}
+function newTaskRule(task,fromSlot,generation=newId()){
+  return {fromSlot,base:task.due,repeat:task.repeat,anchorDay:task.anchorDay??Number(task.due.slice(8)),
+    anchorMonth:task.anchorMonth??Number(task.due.slice(5,7)),generation};
+}
+function currentTaskSeries(task,generation){
+  const seriesId=task.seriesId||task.id;
+  const series={seriesId,itemId:task.id,currentSlot:0,rules:[newTaskRule(task,0,generation)],exceptions:[]};
+  return task.excluded.includes(task.due)||occurrenceAt(series,0)?.due!==task.due?null:series;
+}
+function trackCurrentTask(state,task){
+  const seriesId=task.seriesId||task.id;
+  const existing=state.taskSeries.find(entry=>entry.seriesId===seriesId);
+  if(existing)return existing.itemId===task.id?existing:null;
+  const series=currentTaskSeries(task,newId());
+  if(series)state.taskSeries.push(series);
+  return series;
+}
+export function rollTrackedTasks(state,day,{trackLegacy=false}={}){
+  if(state.version!==4)return;
+  if(!validDate(day))throw Error('日付が範囲外です');
+  const tracked=new Map(state.taskSeries.map(entry=>[entry.itemId,entry]));
+  for(const task of state.items){
+    if(task.type!=='task'||task.repeat==='none')continue;
+    const series=tracked.get(task.id)??(trackLegacy?trackCurrentTask(state,task):null);
+    if(series&&task.due<day)advanceTaskOccurrence(state,series,task,day,{rollover:true});
+  }
+}
+function undoTaskCompletion(state,historyId,now){
+  const entry=state.history.find(row=>row.id===historyId);
+  if(!entry?.task||entry.restoredAt)throw Error('この履歴は復元済み、または元タスクの情報を確認できません');
+  const current=state.items.find(item=>item.repeat!=='none'&&(item.seriesId||item.id)===entry.seriesId);
+  if(current&&taskRecurrences(state,dateKey(now)).get(current.id)?.blocked)
+    throw Error('現行回と完了履歴の対応を確認してください');
+  const restored={...structuredClone(entry.task),id:newId(),repeat:'none',excluded:[]};
+  delete restored.seriesId;
+  state.items.push(restored);
+  entry.restoredAt=now.toISOString();
+  entry.restoredItemId=restored.id;
+}
+function completeTaskOccurrence(state,command,now){
+  const task=state.items.find(item=>item.id===command.itemId&&item.type==='task');
+  if(!task||task.due!==command.due)throw Error('現在の未完了タスクを確認してください');
+  const entry={id:newId(),title:task.title,due:task.due,completedAt:now.toISOString(),sourceId:task.id,
+    seriesId:task.seriesId||task.id,task:structuredClone(task)};
+  if(task.repeat==='none'){
+    if(command.slotNo!==undefined)throw Error('対象のタスクを確認してください');
+    const detached=detachedTaskException(state,task.id);
+    if(detached)detached.detachedState='completed';
+    state.items=state.items.filter(item=>item!==task);
+    state.history.push(entry);
+    return;
+  }
+  const series=trackCurrentTask(state,task);
+    if(!series||command.slotNo!==series.currentSlot)throw Error('現行の発生回を確認してください');
+  const {occurrence}=taskOccurrenceTarget(state,{...command,seriesId:series.seriesId});
+  advanceTaskOccurrence(state,series,task,dateKey(now));
+  entry.occurrence={seriesId:series.seriesId,slotNo:command.slotNo};
+  entry.ruleGeneration=occurrence.rule.generation;
+  state.history.push(entry);
+}
+export function applyTaskOccurrenceOperation(state,command,now){
+  const {day}=taskOperationContext(now);
+  if(state.version!==4||!validDate(day))throw Error('タスク操作の保存形式または日付を確認できません');
+  if(command.kind==='rollover'){
+    rollTrackedTasks(state,day,{trackLegacy:true});
+    return;
+  }
+  if(command.kind==='complete'){completeTaskOccurrence(state,command,now);return;}
+  if(command.kind==='undo-completion'){undoTaskCompletion(state,command.historyId,now);return;}
+  if(command.kind==='add-series'){
+    checkTaskRepeat(command.repeat,command.due);
+    if(command.repeat==='none'||!validDate(command.due))throw Error('繰り返しには初回期限が必要です');
+    const task=command.itemId===undefined?{id:newId(),type:'task',pinned:false,excluded:[]}:
+      state.items.find(item=>item.id===command.itemId&&item.type==='task'&&item.repeat==='none');
+    if(!task||detachedTaskException(state,task.id)||state.history.some(entry=>entry.restoredItemId===task.id))
+      throw Error('独立タスクは元の発生回との関連を保持します');
+    Object.assign(task,{title:typeof command.title==='string'?command.title.trim():'',due:command.due,repeat:command.repeat,
+      anchorDay:Number(command.due.slice(8)),anchorMonth:Number(command.due.slice(5,7))});
+    if(command.itemId===undefined)state.items.push(task);
+    const series=trackCurrentTask(state,task);
+    if(!series)throw Error('繰り返し系列のIDまたは初回期限を確認できません');
+    if(task.due<day)advanceTaskOccurrence(state,series,task,day,{rollover:true});
+    return;
+  }
+  if(['edit-detached','remove-detached'].includes(command.kind)){
+    const item=state.items.find(item=>item.id===command.itemId),exception=detachedTaskException(state,command.itemId);
+    if(!item||!exception||exception.detachedState)throw Error('対象の独立タスクを確認できません');
+    if(command.kind==='remove-detached'){
+      state.items=state.items.filter(entry=>entry!==item);
+      exception.detachedState='deleted';
+    }else{
+      const {newDue,duplicateDecision}=command,title=typeof command.title==='string'?command.title.trim():'';
+      if(newDue!==item.due&&(!validDate(newDue)||newDue<day))throw Error('個別変更の期限は今日以降にしてください');
+      const duplicate=newDue!==null?checkTaskDuplicate(state,title,newDue,item.id,null,duplicateDecision):null;
+      removeTaskDuplicate(state,duplicate,now);
+      Object.assign(item,{title,due:newDue});
+    }
+    return;
+  }
+  const {series,task,occurrence}=taskOccurrenceTarget(state,command);
+  const {slotNo}=command;
+  if(command.kind==='edit-series'){
+    if(slotNo!==series.currentSlot)throw Error('現行の発生回を確認してください');
+    task.title=typeof command.title==='string'?command.title.trim():'';
+    const {newDue,repeat}=command;
+    if(newDue===task.due&&repeat===task.repeat)return;
+    if(task.excluded.length)throw Error('旧形式による除外日との対応を確認してください');
+    checkTaskRepeat(repeat,newDue);
+    if(repeat!=='none'&&!validDate(newDue))throw Error('繰り返しには初回期限が必要です');
+    const affectedFrom=newDue&&newDue<task.due?newDue:task.due;
+    const unknownDate=[...(legacyOccurrenceConflicts(state).get(series.seriesId)??[])].find(due=>due>=affectedFrom);
+    if(unknownDate)throw Error(`系列「${series.seriesId}」に発生回を確認できない旧完了履歴（期限 ${unknownDate}）があるため、規則変更を停止しました`);
+    if(repeat==='none'){
+      if(series.exceptions.length)throw Error('既存の個別例外の対応を確認してください');
+      series.itemId=null;
+      series.currentSlot=null;
+      delete task.seriesId;
+      task.due=newDue;
+      task.repeat='none';
+      return;
+    }
+    const prior=structuredClone(series);
+    const retired=series.rules.filter(rule=>rule.fromSlot>=slotNo);
+    if(retired.length)series.retiredRules=[...(series.retiredRules??[]),...retired];
+    Object.assign(task,{due:newDue,repeat,anchorDay:Number(newDue.slice(8)),anchorMonth:Number(newDue.slice(5,7))});
+    series.rules=[...series.rules.filter(rule=>rule.fromSlot<slotNo),newTaskRule(task,slotNo)];
+    for(const exception of series.exceptions){
+      if(exception.originalRuleGeneration===undefined&&occurrenceAt(series,exception.slotNo)?.due!==exception.originalDue)
+        exception.originalRuleGeneration=taskRuleAt(prior.rules,exception.slotNo).generation;
+    }
+    const completed=state.history.find(entry=>{
+      if(entry.occurrence?.seriesId!==series.seriesId||entry.ruleGeneration!==undefined)return false;
+      const slot=entry.occurrence.slotNo,effective=occurrenceAt(series,slot);
+      return effective?.due!==entry.due||effective.rule.generation!==taskRuleAt(prior.rules,slot)?.generation;
+    });
+    if(completed)throw Error(`系列「${series.seriesId}」の完了済み発生回 ${completed.occurrence.slotNo} の元期限を旧規則で確認できないため、規則変更を停止しました`);
+    assertTaskRuleMappings(state,{taskSeries:[prior]},series.seriesId);
+    if(task.due<day)advanceTaskOccurrence(state,series,task,day,{rollover:true});
+    return;
+  }
+  if(command.kind==='remove-series'){
+    if(slotNo!==series.currentSlot)throw Error('現行の発生回を確認してください');
+    state.items=state.items.filter(item=>item.id!==task.id);
+    series.itemId=null;
+    series.currentSlot=null;
+    delete series.exhaustedTask;
+    return;
+  }
+  const existing=series.exceptions.find(exception=>exception.slotNo===slotNo);
+  if(state.history.some(h=>h.occurrence?.seriesId===series.seriesId&&h.occurrence.slotNo===slotNo))
+    throw Error('完了済みの発生回は操作できません');
+  if(command.kind==='reinstate'){
+    if(!existing||existing.originalDue<day||occurrence.due<day||task.excluded.includes(occurrence.due))throw Error('この発生回は復帰できません');
+    if(existing.kind==='detached'){
+      const detached=state.items.find(item=>item.id===existing.taskId);
+      if(!detached&&existing.detachedState!=='deleted')throw Error('独立タスクの完了または削除状態を確認してください');
+      if(detached)state.items=state.items.filter(item=>item.id!==detached.id);
+    }
+    series.exceptions=series.exceptions.filter(exception=>exception!==existing);
+    if(series.currentSlot===null||slotNo<series.currentSlot)setTaskOccurrence(state,series,task,{...occurrence,slotNo});
+    return;
+  }
+  if(!['detach','omit'].includes(command.kind)||series.currentSlot===null||slotNo<series.currentSlot||
+    slotNo>series.currentSlot&&occurrence.due<day||
+    existing||task.excluded.includes(occurrence.due))throw Error('この発生回は対象にできません');
+  let taskId=null;
+  if(command.kind==='detach'){
+    if(!validDate(command.newDue)||command.newDue<day)throw Error('個別変更の期限は今日以降にしてください');
+    const title=typeof command.title==='string'?command.title.trim():'';
+    const duplicate=checkTaskDuplicate(state,title,command.newDue,slotNo===series.currentSlot?task.id:null,command,command.duplicateDecision);
+    removeTaskDuplicate(state,duplicate,now);
+    if(series.currentSlot===null||slotNo<series.currentSlot)throw Error('重複の削除後に元の発生回を確認できません');
+    taskId=newId();
+    state.items.push({id:taskId,type:'task',title,due:command.newDue,repeat:'none',excluded:[],pinned:false});
+  }
+  series.exceptions.push({slotNo,kind:taskId?'detached':'deleted',originalDue:occurrence.due,
+    originalRuleGeneration:occurrence.rule.generation,taskId});
+  if(slotNo===series.currentSlot)advanceTaskOccurrence(state,series,task,day);
 }
 export function rollTasks(state, today = dateKey()) {
   if (!validDate(today)) throw Error('日付が範囲外です');

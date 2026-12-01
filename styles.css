@@ -73,3 +73,5 @@
 .batch-actions{justify-content:flex-end;padding:8px 16px max(12px,env(safe-area-inset-bottom));border-top:1px solid var(--line)}
 .batch-warning{color:#734a25}
 .batch-consent{display:flex;align-items:center;gap:8px;min-height:44px;margin-top:8px}
+.confirm-actions.duplicate-task-actions{flex-direction:column;align-items:stretch}
+.duplicate-task-actions button{overflow-wrap:anywhere;text-align:left}

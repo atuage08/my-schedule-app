@@ -170,8 +170,13 @@ try{
   await wait(()=>!document.querySelector('#editor').open);
   verify(JSON.parse(localStorage.getItem(STORAGE_KEY)).items.find(item=>item.id===entry.id).title==='架空ブラウザ編集');
   document.querySelector(`[data-edit="${entry.id}"]`).click();action('この項目を削除');
-  await wait(()=>document.querySelector('#delete-confirm').open);action('キャンセル');
-  await wait(()=>!document.querySelector('#delete-confirm').open);verify(JSON.parse(localStorage.getItem(STORAGE_KEY)).items.some(item=>item.id===entry.id));
+  const confirmation=document.querySelector('#delete-confirm');
+  await wait(()=>confirmation.open);
+  const closed=new Promise(resolve=>confirmation.addEventListener('close',resolve,{once:true}));
+  action('キャンセル');action('この項目を削除');
+  verify(!confirmation.open);
+  await closed;
+  verify(JSON.parse(localStorage.getItem(STORAGE_KEY)).items.some(item=>item.id===entry.id));
   action('この項目を削除');await wait(()=>document.querySelector('#delete-confirm').open);action('削除する');
   await wait(()=>!document.querySelector('#editor').open);verify(!JSON.parse(localStorage.getItem(STORAGE_KEY)).items.some(item=>item.id===entry.id));
   document.querySelector('[data-complete]').click();await wait(()=>JSON.parse(localStorage.getItem(STORAGE_KEY)).history.length===1);
@@ -258,7 +263,7 @@ try{
   verify(document.querySelector('#add').disabled);verify(!!document.querySelector('.recovery-protection'));verify(dataWrites===1);
   document.querySelector('[data-retained-id]').click();await wait(binReady);
   const retained=await captureQuarantine();verify(retained.text===originalRaw);verify(document.querySelector('.recovery-protection').textContent.includes('再読み込み'));verify(dataWrites===1);
-  verify(buttons().find(b=>b.textContent==='このバックアップで復旧する').disabled);
+  verify(!buttons().some(b=>b.textContent==='このバックアップで復旧する'));
   step='distinct-current-and-protected';const protectedB='{browser-B-while-protected';originalSet.call(localStorage,STORAGE_KEY,protectedB);
   window.dispatchEvent(new StorageEvent('storage',{key:STORAGE_KEY}));await new Promise(resolve=>setTimeout(resolve,100));
   action('現在の破損データの退避ファイルを準備');await wait(binReady);const observedB=await captureQuarantine();

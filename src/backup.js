@@ -1,4 +1,4 @@
-import {parseState,serializeState,rollTasks,taskRecurrences,dateKey,newId,STATE_VERSIONS,upgradeStateToV4} from './model.js';
+import {parseState,serializeState,rollTasks,rollTrackedTasks,taskRecurrences,dateKey,newId,STATE_VERSIONS,upgradeStateToV4} from './model.js';
 import {suspendLink} from './notification-v3.js';
 
 export const MAX_FILE_BYTES=8*1024*1024;
@@ -82,15 +82,21 @@ export async function createBackup(data,now=new Date()){
 export function prepareRestore(data,day=dateKey(),generation){
   const original=checkedData(data),candidate=structuredClone(original);
   suspendLink(candidate);
-  try{rollTasks(candidate,day);}catch{fail('date','現在日付が対応範囲外、または繰り越しを計算できません');}
+  try{rollTasks(candidate,day);rollTrackedTasks(candidate,day);}catch{fail('date','現在日付が対応範囲外、または繰り越しを計算できません');}
   const target=generation===undefined?candidate:upgradeStateToV4(candidate,generation);
   const raw=serializeState(target),byId=new Map(target.items.map(item=>[item.id,item]));
   const recurrences=taskRecurrences(candidate,day);
+  const beforeSlots=new Map(original.taskSeries?.map(series=>[series.itemId,series.currentSlot]));
+  const afterSlots=new Map(target.taskSeries?.map(series=>[series.itemId,series.currentSlot]));
   const changes=[];
   const retained=[];
   for(const item of original.items)if(item.type==='task'){
     const after=byId.get(item.id);
-    if(after.due!==item.due)changes.push({title:item.title,before:item.due,after:after.due,reason:'現在日付へ期限を繰り越します'});
+    if(after.due!==item.due||beforeSlots.get(item.id)!==afterSlots.get(item.id)){
+      const change={title:item.title,before:item.due,after:after.due,reason:'現在日付へ期限を繰り越します'};
+      if(beforeSlots.has(item.id))Object.assign(change,{beforeSlot:beforeSlots.get(item.id),afterSlot:afterSlots.get(item.id)});
+      changes.push(change);
+    }
     if(recurrences.get(item.id)?.due===null)retained.push({title:item.title,due:after.due});
   }
   const notificationReview=original.notificationLink?{previousMode:original.notificationLink.mode,

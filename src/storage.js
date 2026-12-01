@@ -1,6 +1,7 @@
 import {NOTIFICATIONS_ENABLED,assertBasicMutation} from './features.js';
 import {stageV3,needsV3} from './notification-v3.js';
 import {STORAGE_KEY,V4_STORAGE_KEY,parseState,serializeState,seed,rollTasks,dateKey,validDate,newId,upgradeStateToV4,assertV4Mutation} from './model.js';
+import {applyTaskOccurrenceOperation,taskOperationContext} from './model.js';
 import {checkedData,createBackup,createQuarantine,prepareRestore,dataDigest,freeze} from './backup.js';
 import {stageRemovals,commitRemovals,readRemovals} from './notification-removals.js';
 
@@ -101,7 +102,7 @@ export function parseMeta(raw){
 export class ScheduleStore{
   #backupBases=new WeakMap();
   #restoreBackupBase=null;
-  #restorePreviews=new WeakMap();
+  #restorePreview=null;
   constructor({storage,locks,now=()=>new Date(),upgradeV4=false}={}){
     this.storage=storage;this.locks=locks;this.now=now;this.raw=undefined;this.state=null;this.status='unavailable';this.revision=0;this.busy=false;this.lastWall=now().getTime();this.clockBack=false;
     // A write-outcome latch is independent of later successful reads. Its only
@@ -263,7 +264,7 @@ export class ScheduleStore{
     if(!result.ok&&!this.protection&&this.locks?.request)await this.refresh();
     return result;
   }
-  async _prepareV4(candidate,{generation,day,legacy,recovery=false}){
+  async _prepareV4(candidate,{generation,day,legacy,recovery=false,approvalIssue}){
     const base=this.token();
     const markerBefore=this.marker,ended=endedV4(markerBefore);
     const previous=ended?this._endedCandidate(ended.attempt):null;
@@ -275,15 +276,17 @@ export class ScheduleStore{
     if(this.storage.getItem(V4_STATE_KEY)!==markerBefore||this.storage.getItem(this.dataKey)!==previous||
       this.storage.getItem(V4_META_KEY)!==null||
       this.storage.getItem(STORAGE_KEY)!==legacy)throw error('conflict');
+    const issue=approvalIssue?.();
+    if(issue)throw error(issue);
     const marker=JSON.stringify(pending);
     // An uncertain journal write can leave a pending entry, but never authorizes a body write.
     try{
       this.storage.setItem(V4_STATE_KEY,marker);
       if(this.storage.getItem(V4_STATE_KEY)!==marker)throw error('migration-state');
     }catch{throw error('migration-state');}
-    return this._resumeV4(marker,pending,recovery?candidate:undefined);
+    return this._resumeV4(marker,pending,recovery?candidate:undefined,approvalIssue);
   }
-  async _resumeV4(marker,pending,recoveryCandidate){
+  async _resumeV4(marker,pending,recoveryCandidate,approvalIssue){
     const fail=reason=>({ok:false,committed:false,reason,message:messages[reason]});
     let legacy;
     try{
@@ -311,6 +314,8 @@ export class ScheduleStore{
       }
       if(this.storage.getItem(V4_STATE_KEY)!==marker||this.storage.getItem(STORAGE_KEY)!==legacy||hasActivationEvidence()||
         this.storage.getItem(this.dataKey)!==existing)return fail('conflict');
+      const issue=approvalIssue?.();
+      if(issue)return fail(issue);
       if(existing!==candidate){
         try{this.storage.setItem(this.dataKey,candidate);}catch{
           try{if(this.storage.getItem(this.dataKey)===existing)return fail('save');}catch{/* The body write outcome is unknown. */}
@@ -438,7 +443,30 @@ export class ScheduleStore{
       return result;
     });
   }
-  async rollover(){return this.mutate(draft=>rollTasks(draft,dateKey(this.now())),this.token(),{user:false});}
+  async rollover(){
+    if(this.upgradeV4&&this.state?.version===4)
+      return this.taskOccurrenceOperation({kind:'rollover'},this.token(),taskOperationContext(this.now()));
+    return this.mutate(draft=>rollTasks(draft,dateKey(this.now())),this.token(),{user:false});
+  }
+  async taskOccurrenceOperation(command,base,context){
+    if(!this.upgradeV4||this.status!=='ready')return {ok:false,reason:'blocked',message:messages.blocked};
+    const request=structuredClone(command);
+    return this._operation(()=>{
+      this._check(base);
+      const now=this.now(),current=taskOperationContext(now);
+      if(context?.day!==current.day||context?.zone!==current.zone)throw error('date');
+      const draft=structuredClone(this.state);
+      try{
+        applyTaskOccurrenceOperation(draft,request,now);
+        assertBasicMutation(this.state,draft);
+        if(serializeState(draft)===this.raw)return {ok:true,committed:false,verified:true};
+        draft.saveRevision=newId();
+        const result=this._write(serializeState(draft));
+        if(result.ok&&request.kind!=='rollover'){this.engagedInSession=true;result.warning=this._metadata(meta=>({...meta,engaged:true}));}
+        return result;
+      }catch(cause){return {ok:false,reason:cause.code||'task-operation',message:cause.message,duplicates:cause.duplicates};}
+    });
+  }
   removalStatus(){try{return {entries:readRemovals(this.storage).value.entries,unavailable:false};}catch{return {entries:[],unavailable:true};}}
   async backup(){
     // A single read fixes the snapshot, even when write locks are unavailable.
@@ -490,9 +518,10 @@ export class ScheduleStore{
     const data=checkedData(source.data);
     if(!this.upgradeV4&&data.version===4)throw error('migration-state');
     const generation=this.upgradeV4?newId():undefined;
+    const context=taskOperationContext(this.now());
     const preview=freeze({sourceData:data,exportedAt:source.exportedAt,base,emergency:this.status!=='ready',
-      initialRecovery:this.canInitialRecover,plan:prepareRestore(data,dateKey(this.now()),generation)});
-    this.#restorePreviews.set(preview,generation);
+      initialRecovery:this.canInitialRecover,context,plan:prepareRestore(data,context.day,generation)});
+    this.#restorePreview={preview,generation};
     return preview;
   }
   get canInitialRecover(){
@@ -505,9 +534,11 @@ export class ScheduleStore{
   }
   get canRestore(){return this.canInitialRecover||['ready','corrupt','missing'].includes(this.status)&&this.readMode==='active';}
   async restore(preview,approval){
-    if(!this.#restorePreviews.has(preview))return {ok:false,reason:'conflict',message:messages.conflict};
+    const confirmation=this.#restorePreview;
+    if(!confirmation||confirmation.preview!==preview)return {ok:false,reason:'conflict',message:messages.conflict,preview:null};
     if(!approval?.replace||(preview.emergency&&(!approval.emergency||!['saved','skip'].includes(approval.quarantine))))return {ok:false,reason:'approval',message:'置き換え範囲と元データ消失の確認が必要です'};
     const result=await this._operation(async()=>{
+      if(this.#restorePreview!==confirmation)throw error('conflict');
       this._check(preview.base);
       if(!this.canRestore||preview.initialRecovery!==this.canInitialRecover)throw error('blocked');
       if(!preview.emergency&&!this.restoreBackupConfirmed(preview))throw error('restore-backup');
@@ -516,11 +547,25 @@ export class ScheduleStore{
           throw error('restore-backup');
         this.verifyQuarantine(approval.artifact);
       }
-      const plan=prepareRestore(preview.sourceData,dateKey(this.now()),this.#restorePreviews.get(preview));
-      if(plan.raw!==preview.plan.raw||JSON.stringify(plan.retained)!==JSON.stringify(preview.plan.retained))return {ok:false,reason:'date',message:messages.date,preview:this.preview({data:preview.sourceData,exportedAt:preview.exportedAt},preview.base)};
+      const context=taskOperationContext(this.now());
+      const plan=prepareRestore(preview.sourceData,context.day,confirmation.generation);
+      if(context.zone!==preview.context.zone||(preview.initialRecovery&&context.day!==preview.context.day)||plan.raw!==preview.plan.raw||
+        JSON.stringify(plan.retained)!==JSON.stringify(preview.plan.retained)||
+        JSON.stringify(plan.changes)!==JSON.stringify(preview.plan.changes)){
+        this.#restorePreview=null;
+        return {ok:false,reason:'date',message:messages.date,preview:this.preview({data:preview.sourceData,exportedAt:preview.exportedAt},preview.base)};
+      }
       if(preview.initialRecovery){
-        const restored=await this._prepareV4(plan.raw,{generation:plan.candidate.saveGeneration,day:null,legacy:preview.base.raw,recovery:true});
-        if(restored.ok){this.#restoreBackupBase=null;this.#restorePreviews.delete(preview);}
+        const approvalIssue=()=>{
+          if(this.#restorePreview!==confirmation)return 'conflict';
+          const latest=taskOperationContext(this.now());
+          if(latest.day!==context.day||latest.zone!==context.zone){
+            this.#restorePreview=null;
+            return 'date';
+          }
+        };
+        const restored=await this._prepareV4(plan.raw,{generation:plan.candidate.saveGeneration,day:null,legacy:preview.base.raw,recovery:true,approvalIssue});
+        if(restored.ok&&this.#restorePreview===confirmation)this.#restorePreview=null;
         return restored;
       }
       const recoveryTarget=preview.emergency&&typeof preview.base.raw==='string'?{raw:preview.base.raw,capturedAt:this.now().toISOString()}:null;
@@ -530,7 +575,7 @@ export class ScheduleStore{
         (this.retainedRecoveries.length>=8||this.retainedRecoveries.reduce((sum,target)=>sum+target.raw.length*2,0)+recoveryTarget.raw.length*2>32*1024*1024))throw error('retention-limit');
       const changed=this.status!=='ready'||plan.raw!==serializeState(this.state);
       const result=this._write(plan.raw,{recovery:preview.emergency});
-      if(result.ok){this.#restoreBackupBase=null;this.#restorePreviews.delete(preview);}
+      if(result.ok&&this.#restorePreview===confirmation)this.#restorePreview=null;
       if(result.ok&&preview.emergency)this.retainedRecoveries=[]; // Includes recovery of a deleted key.
       else if(recoveryTarget){
           let target=this.retainedRecoveries.find(target=>target.raw===recoveryTarget.raw);
@@ -540,6 +585,11 @@ export class ScheduleStore{
       if(result.ok&&changed){this.engagedInSession=true;result.warning=this._metadata(meta=>({...meta,engaged:true}));}
       return result;
     });
+    if(result.ok)this.#restoreBackupBase=null;
+    if(result.ok||['date','conflict','blocked','unverified','migration-state'].includes(result.reason)||result.reason?.startsWith('quarantine-')){
+      if(this.#restorePreview===confirmation)this.#restorePreview=null;
+      if(!result.ok&&!Object.hasOwn(result,'preview'))result.preview=null;
+    }
     if(preview.initialRecovery&&!result.ok&&!this.protection&&this.locks?.request)await this.refresh();
     return result;
   }

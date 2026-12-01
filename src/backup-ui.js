@@ -133,32 +133,35 @@ export function createBackupUI({store,onChange,notify}){
     })));
     if(quarantine)panels.push(fileActions(quarantine,true));
     if(preview){
-      const stale=protectedOutcome||!store.matches(preview.base),plan=preview.plan;
-      const backupOK=preview.emergency||store.restoreBackupConfirmed(preview);
+      const shown=preview,shownQuarantine=quarantine;
+      const stale=protectedOutcome||!store.matches(shown.base),plan=shown.plan;
+      const backupOK=shown.emergency||store.restoreBackupConfirmed(shown);
       const ack=h('input',{type:'checkbox',id:'replace-ack',disabled:busy||stale||!backupOK});
       const loss=h('input',{type:'checkbox',id:'loss-ack',disabled:busy||stale});
       const quarantineOK=quarantineSaved&&quarantine?.source==='current'&&quarantine.targetId===current.id&&quarantine.raw===preview.base.raw;
       const mustSaveRaw=store.upgradeV4&&typeof preview.base.raw==='string';
       const allowSkip=!mustSaveRaw;
       const skip=h('input',{type:'checkbox',id:'skip-ack',disabled:busy||stale});
-      const submit=button(preview.emergency?'このバックアップで復旧する':'現在データを置き換える',()=>work(async()=>{
-        const result=await store.restore(preview,{replace:ack.checked,emergency:loss.checked,
-          quarantine:quarantineOK?'saved':allowSkip&&(skip.checked||store.upgradeV4&&preview.base.raw===null)?'skip':null,artifact:quarantineOK?quarantine:null});
+      const submit=button(shown.emergency?'このバックアップで復旧する':'現在データを置き換える',()=>work(async()=>{
+        if(!dialog.open||preview!==shown)return;
+        const result=await store.restore(shown,{replace:ack.checked,emergency:loss.checked,
+          quarantine:quarantineOK?'saved':allowSkip&&(skip.checked||store.upgradeV4&&shown.base.raw===null)?'skip':null,artifact:quarantineOK?shownQuarantine:null});
         if(result.ok){preview=null;quarantine=null;quarantineSaved=false;message='保存と読み戻し確認が完了しました';notify('復元と保存後の確認が完了しました');}
-        else{if(result.preview)preview=result.preview;message=result.message;notify(result.message);}
+        else{if(Object.hasOwn(result,'preview'))preview=result.preview;message=result.message;notify(result.message);}
         if(result.warning)message+='。'+result.warning;
       }),true);
-      function enable(){submit.disabled=busy||stale||!backupOK||!store.locks?.request||!ack.checked||
-        (preview.emergency&&(!loss.checked||!quarantineOK&&!(allowSkip&&(skip.checked||store.upgradeV4&&preview.base.raw===null))));}
+      function enable(){submit.disabled=preview!==shown||busy||stale||!backupOK||!store.locks?.request||!ack.checked||
+        (shown.emergency&&(!loss.checked||!quarantineOK&&!(allowSkip&&(skip.checked||store.upgradeV4&&shown.base.raw===null))));}
       ack.onchange=loss.onchange=skip.onchange=enable;
       panels.push(h('section',{class:'restore-preview'},h('h3',{},'置き換え前の最終確認'),
         hint('バックアップ作成日時：'+preview.exportedAt),
         h('p',{},'現在：'+(store.state?describe(store.state):'確認不能')),
         h('p',{},'元バックアップ：'+describe(preview.sourceData)),h('p',{},'復元後の候補：'+describe(plan.candidate)),
-        hint('繰り越し基準日：'+plan.day),
+        hint('繰り越し基準日：'+plan.day+'（'+preview.context.zone+'）'),
         plan.notificationReview&&hint('復元後は通知連携を照合待ちにします。今回保留にする依頼 '+plan.notificationReview.suspended+'件。'),
         h('p',{},`期限変更 ${plan.changes.length}件・対応範囲内に次回がなく保持するタスク ${plan.retained.length}件`),
-        plan.changes.map(change=>h('p',{class:'rollover-change'},change.title,h('br'),`${change.before} → ${change.after}：${change.reason}`)),
+        plan.changes.map(change=>h('p',{class:'rollover-change'},change.title,h('br'),`${change.before} → ${change.after}：${change.reason}`,
+          change.beforeSlot!==undefined&&h('small',{},` 発生番号 ${change.beforeSlot} → ${change.afterSlot}`))),
         plan.retained.map(item=>h('p',{class:'rollover-change'},item.title,h('br'),`${item.due}：対応範囲内に次回なし。元の期限で保持します。`)),
         h('p',{class:'error'},'予定・タスク・完了履歴をすべて置き換えます。マージはしません。このバックアップ以後の変更と履歴は残りません。履歴は期限削除しませんが、件数・容量上限があります。'),
         stale&&h('p',{class:'error'},'確認中に現在データが変わりました。ファイルを選び直してください。'),
@@ -170,7 +173,7 @@ export function createBackupUI({store,onChange,notify}){
         preview.emergency&&store.upgradeV4&&!preview.initialRecovery&&preview.base.raw===null&&hint('v4の保存先が欠落しています。旧データは参照せず、選択したバックアップをv4専用領域へ復元します。'),
         preview.emergency&&quarantineOK&&hint('この元データの退避ファイルについて保存確認を受け付けています。'),
         preview.initialRecovery&&hint(preview.base.raw===null?'旧キーの原文が存在しません。選択したJSONを空のv4専用領域へ初期復旧します。':'選択したJSONを空のv4専用領域へ初期復旧し、旧キーの破損原文を保持します。'),
-        h('div',{class:'backup-bottom'},button('復元をキャンセル',()=>{preview=null;message='キャンセルしました。現在データは変更していません';draw();},busy),submit)));
+        h('div',{class:'backup-bottom'},button('復元をキャンセル',()=>{if(preview===shown){preview=null;message='キャンセルしました。現在データは変更していません';draw();}},busy),submit)));
     }
     panels.push(h('p',{role:'alert',class:'error'},message),hint('iOS 17以降を検証対象とします。Safariとホーム画面版はそれぞれ実機確認が必要です。閉じている間のOS通知は行いません。'));
     replace(dialog,h('div',{class:'backup-body'},panels));

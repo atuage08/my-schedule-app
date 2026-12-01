@@ -11,6 +11,7 @@ import {createBackupUI} from './backup-ui.js';
 import {createBatchImportUI} from './batch-import-ui.js';
 import {UpgradeNotice,UPGRADE_KEY} from './upgrade-notice.js';
 import {notificationSettings,notificationFromLocal,stamp,MIN_DATE,MAX_DATE,MAX_EVENT_END,REPEATS,createCalendarSummaryRequests,validDate,deletionPlan,editEventOccurrence,clampDate,dueGroups,restore,removeItem,newId,STORAGE_KEY,dateKey,localDate,addDays,previousLocalDate,defaults,shiftEnd,validateItem,rollTasks,taskRecurrences,taskRuleMappingConflicts,complete,agendaPage,eventOccurrence} from './model.js';
+import {TASK_REPEATS,taskOccurrenceDate,taskOccurrenceHorizon,taskOperationContext,virtualTaskOccurrences} from './model.js';
 const {h,replace}=createDom(document),$=selector=>document.querySelector(selector);
 const fmt=(date,options={month:'long',day:'numeric',weekday:'short'})=>localDate(date).toLocaleDateString('ja-JP',options);
 const storage={getItem:key=>localStorage.getItem(key),setItem:(key,value)=>localStorage.setItem(key,value)};
@@ -23,6 +24,8 @@ const TASK_PAGE_SIZE=50;
 let taskPageDay,taskPage=1;
 const calendarRequests=createCalendarSummaryRequests(updateCalendar);
 let calendarBooting=true,calendarRefreshes=0,calendarReadFailed=false,calendarTimeZone;
+let calendarTaskProjection;
+let refreshClock=taskOperationContext(),dayRefreshTimer;
 let editorReadGeneration=0,editorReadFailed=false;
 const calendarAnnouncement=h('p',{id:'calendar-announcement',class:'visually-hidden',role:'status'});
 document.body.append(calendarAnnouncement);
@@ -49,19 +52,82 @@ async function mutate(action,base=store.token()){
 const empty=text=>h('p',{class:'empty'},text);
 const hint=text=>h('p',{class:'hint'},text);
 const textButton=(text,attributes={})=>h('button',attributes,text);
+function chooseTaskAction(title,message,options,{duplicates=false,dangerValue}={}){
+  const dialog=$('#delete-confirm');
+  if(dialog.open||dialog.taskChoicePending)return Promise.resolve('cancel');
+  const choice={answer:'cancel'};
+  const form=h('form',{method:'dialog'},h('h2',{id:'delete-title'},title),typeof message==='string'?h('p',{},message):message,
+    h('div',{class:duplicates?'confirm-actions duplicate-task-actions':'confirm-actions'},textButton('キャンセル',{value:'cancel'}),
+      options.map(([value,label])=>textButton(label,{value,class:value===dangerValue?'danger':null}))));
+  replace(dialog,form);
+  form.onsubmit=event=>{
+    event.preventDefault();
+    if(dialog.taskChoicePending!==choice||!dialog.open)return;
+    const value=event.submitter?.value;
+    if(options.some(option=>option[0]===value))choice.answer=value;
+    try{dialog.close();}catch{choice.answer='cancel';}
+  };
+  return new Promise(resolve=>{
+    const finish=()=>{
+      if(dialog.taskChoicePending!==choice)return;
+      dialog.taskChoicePending=null;
+      dialog.removeEventListener('close',finish);
+      resolve(choice.answer);
+    };
+    dialog.taskChoicePending=choice;
+    dialog.addEventListener('close',finish);
+    try{dialog.showModal();}catch{finish();}
+  });
+}
+function cancelTaskChoice(){
+  const dialog=$('#delete-confirm');
+  if(dialog.taskChoicePending)dialog.taskChoicePending.answer='cancel';
+  if(dialog.open)dialog.close();
+}
+const taskSeriesFor=task=>state.taskSeries?.find(entry=>entry.itemId===task?.id);
+const taskSlotRef=task=>({seriesId:task.seriesId||task.id,slotNo:taskSeriesFor(task)?.currentSlot??0,due:task.due});
+function taskOrigin(taskId){
+  return state.taskSeries?.find(entry=>entry.exceptions.some(exception=>exception.taskId===taskId));
+}
+function duplicateTaskLabel(target){
+  const kind={task:'通常タスク',detached:'個別変更タスク',current:'系列の現行回',virtual:'系列の将来回'}[target.kind];
+  const identity=target.itemId?`タスクID ${target.itemId}`:`系列ID ${target.seriesId}・発生回 ${target.slotNo}`;
+  const origin=target.origin?` 元系列 ${target.origin.title||target.origin.seriesId}・元期限 ${target.origin.due}`:'';
+  return `削除する　${target.title} ／ ${target.due} ／ ${kind} ／ ${identity}${origin}`;
+}
+async function saveTaskOperation(command,base=store.token(),context=taskOperationContext()){
+  if(processing||storageBlocked)return false;
+  processing=true;render();
+  try{
+    let result=await store.taskOccurrenceOperation(command,base,context);
+    if(result.reason==='task-duplicate'){
+      const choice=await chooseTaskAction('同じ名称・期限のタスクがあります','残す項目を選んでください。削除する場合は選択した1件だけを削除します。',
+        [['keep','両方残す'],...result.duplicates.map((target,index)=>[String(index),duplicateTaskLabel(target)])],{duplicates:true});
+      if(choice==='cancel')return false;
+      const duplicateDecision=choice==='keep'?'keep':{remove:result.duplicates[Number(choice)]};
+      result=await store.taskOccurrenceOperation({...command,duplicateDecision},base,context);
+    }
+    lastSaveWarning=result.warning||'';lastMutationFailed=!result.ok;
+    if(!result.ok)notify(result.message);
+    else notify('保存と読み戻し確認が完了しました');
+    return result.ok;
+  }finally{processing=false;updateApp();}
+}
 function confirmDeletion(item,scope,occurrence){
-  const panel=$('#delete-confirm'),plan=deletionPlan(state,item.id,scope,occurrence);
+  const plan=deletionPlan(state,item.id,scope,occurrence);
   const target=plan.kind==='event-series'?`シリーズ全体（過去・今後のすべての回と関連する例外予定 ${plan.exceptionCount} 件）`
     :plan.kind==='task-series'?'繰り返しタスクのシリーズ全体（現在と今後の回）'
     :plan.kind==='event-exception'?`${fmt(item.start.slice(0,10))}のこの例外予定だけ（元の回：${fmt(plan.occurrence)}）`
     :plan.kind==='event-occurrence'?`${fmt(plan.occurrence)}開始の今回だけ（関連する例外予定 ${plan.exceptionCount} 件を含む）`
     :plan.kind==='task-occurrence'?`${fmt(plan.occurrence)}期限の今回だけ`:'この項目だけ';
   const onlyOne=['event-exception','event-occurrence','task-occurrence'].includes(plan.kind);
-  replace(panel,h('form',{method:'dialog'},h('h2',{id:'delete-title'},'削除の確認'),h('p',{},`「${item.title}」を削除しますか？`),h('p',{},h('strong',{},'削除範囲：'+target)),hint((onlyOne?'元シリーズのほかの回は残ります。':'この操作は取り消せません。')+'完了履歴は削除しません。'+(NOTIFICATIONS_ENABLED&&item.type==='event'?' Apple側のリマインダーは自動削除されません。連携済みの場合は専用一覧で確認してください。':'' )),h('div',{class:'confirm-actions'},textButton('キャンセル',{value:'cancel'}),textButton('削除する',{value:'delete',class:'danger'}))));
-  return new Promise(resolve=>{panel.returnValue='cancel';panel.addEventListener('close',()=>resolve(panel.returnValue==='delete'),{once:true});panel.showModal();});
+  const details=[h('p',{},`「${item.title}」を削除しますか？`),h('p',{},h('strong',{},'削除範囲：'+target)),
+    hint((onlyOne?'元シリーズのほかの回は残ります。':'この操作は取り消せません。')+'完了履歴は削除しません。'+
+      (NOTIFICATIONS_ENABLED&&item.type==='event'?' Apple側のリマインダーは自動削除されません。連携済みの場合は専用一覧で確認してください。':''))];
+  return chooseTaskAction('削除の確認',details,[['delete','削除する']],{dangerValue:'delete'}).then(choice=>choice==='delete');
 }
 function taskRow(task,recurrence){
-  const due=task.due?fmt(task.due,{month:'short',day:'numeric'})+(task.repeat!=='none'?' · '+REPEATS[task.repeat]:''):null;
+  const due=task.due?fmt(task.due,{month:'short',day:'numeric'})+(task.repeat!=='none'?' · '+TASK_REPEATS[task.repeat]:''):null;
   return h('div',{class:'task-row'},
     textButton('',{class:'checkbox','data-complete':task.id,'data-blocked-occurrence':recurrence?.blocked?'':null,'aria-label':task.title+'を完了'}),
     h('button',{class:'item-title','data-edit':task.id},h('span',{},task.title),
@@ -70,6 +136,82 @@ function taskRow(task,recurrence){
       recurrence?.ruleMappingSlots&&h('small',{},'周期変更後の例外の対応先を確認できないため操作を停止しています'),
       recurrence?.due===null&&h('small',{},'対応範囲内に次回なし')),
     !task.due&&textButton(task.pinned?'◆':'◇',{class:'pin '+(task.pinned?'active':''),'data-pin':task.id,'aria-label':task.pinned?'ピンを外す':'ピン留め'}));
+}
+function virtualTaskRow(occurrence,task){
+  const button=textButton('',{type:'button',class:'item-title',disabled:processing||storageBlocked,'data-virtual-slot':occurrence.slotNo});
+  button.append(h('span',{},task.title),h('small',{},'繰り返し予定'));
+  button.onclick=()=>openVirtualTask(occurrence,task);
+  return h('div',{class:'task-row'},button);
+}
+function openVirtualTask(occurrence,task){
+  const dialog=$('#editor'),base=store.token(),context=taskOperationContext();
+  const ref={seriesId:occurrence.seriesId,slotNo:occurrence.slotNo,due:occurrence.due};
+  dialog.entrySession={isNew:false};
+  const close=textButton('閉じる',{type:'button',id:'protected-close'});
+  close.onclick=()=>dialog.close();
+  if(occurrence.blocked){
+    replace(dialog,h('div',{class:'backup-body'},h('h2',{id:'editor-title'},task.title),h('p',{},occurrence.due),
+      hint('旧完了履歴または規則との対応を確認できないため閲覧のみできます。'),close));
+    if(!dialog.open)dialog.showModal();return;
+  }
+  const form=h('form',{id:'virtual-task-form',class:'backup-body'},h('h2',{id:'editor-title'},task.title),
+    h('p',{},'元の期限 '+occurrence.due+'（繰り返し予定）'),h('label',{},'名称',h('input',{name:'title',value:task.title,required:true,maxlength:160})),
+    h('label',{},'個別変更後の期限',h('input',{name:'due',type:'date',value:occurrence.due,min:context.day,max:MAX_DATE,required:true})),
+    h('div',{class:'confirm-actions'},close,h('button',{type:'submit'},'今回だけ変更'),
+      textButton('今回だけ削除',{type:'button',id:'omit-virtual'}),textButton('系列全体を編集',{type:'button',id:'edit-virtual-series'})));
+  replace(dialog,form);
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    if(await saveTaskOperation({kind:'detach',...ref,title:form.elements.title.value,newDue:form.elements.due.value},base,context))dialog.close();
+  };
+  $('#omit-virtual').onclick=async()=>{
+    if(await chooseTaskAction('今回だけ削除',occurrence.due+'の発生回だけを削除します。',[['omit','削除する']])!=='omit')return;
+    if(await saveTaskOperation({kind:'omit',...ref},base,context))dialog.close();
+  };
+  $('#edit-virtual-series').onclick=()=>{dialog.close();openEditor(task,null,'all');};
+  if(!dialog.open)dialog.showModal();
+}
+async function reinstateTask(series,exception,base,context){
+  const due=taskOccurrenceDate(series,exception.slotNo);
+  if(!due)return false;
+  const current=state.items.find(item=>item.id===series.itemId);
+  const impact=!current||exception.slotNo<series.currentSlot?'復帰した回が現行の未完了タスクになります。':'現在の未完了期限は維持します。';
+  const target=exception.kind==='detached'&&!exception.detachedState?'独立タスクを取り下げます。':'';
+  if(await chooseTaskAction('発生回を系列に戻す','復帰後の期限 '+due+'。期限時刻はありません。'+impact+target,[['restore','復帰する']])!=='restore')return false;
+  return saveTaskOperation({kind:'reinstate',seriesId:series.seriesId,slotNo:exception.slotNo,due},base,context);
+}
+function taskSeriesDetails(series,task,base,context){
+  if(!series&&task.repeat==='none')return null;
+  const seriesId=series?.seriesId||task.seriesId||task.id;
+  const upcoming=validDate(task.due)?[...virtualTaskOccurrences(state,task.due,taskOccurrenceHorizon(task.due),seriesId)]:[];
+  const exceptions=(series?.exceptions??[]).map(exception=>{
+    const due=taskOccurrenceDate(series,exception.slotNo);
+    const label=exception.kind==='deleted'?'個別削除':exception.detachedState==='completed'?'独立タスクは完了済み':
+      exception.detachedState==='deleted'?'独立タスクは削除済み':'個別変更';
+    const recoverable=due>=context.day&&exception.originalDue>=context.day&&
+      (exception.kind==='deleted'||exception.taskId!==null&&exception.detachedState!=='completed');
+    const button=textButton('この回を復帰',{type:'button',disabled:!recoverable,'data-reinstate-slot':exception.slotNo});
+    button.onclick=async()=>{if(await reinstateTask(series,exception,base,context))$('#editor').close();};
+    return h('div',{},h('p',{},due||exception.originalDue,'　'+label),button);
+  });
+  return h('div',{},upcoming.length>0&&h('details',{},h('summary',{},'次の3か月の発生回'),upcoming.map(occurrence=>virtualTaskRow(occurrence,task))),
+    exceptions.length>0&&h('details',{},h('summary',{},'個別変更・削除した回'),exceptions));
+}
+function exhaustedTaskList(){
+  const entries=state.taskSeries?.filter(series=>series.exhaustedTask&&series.exceptions.length)??[];
+  if(!entries.length)return null;
+  return h('section',{class:'tasks'},h('h2',{},'次回のない繰り返しタスク'),entries.map(series=>{
+    const button=textButton(series.exhaustedTask.title,{type:'button',class:'item-title',disabled:processing||storageBlocked});
+    button.onclick=()=>{
+      const dialog=$('#editor'),close=textButton('閉じる',{type:'button'});
+      dialog.entrySession={isNew:false};
+      close.onclick=()=>dialog.close();
+      replace(dialog,h('div',{class:'backup-body'},h('h2',{id:'editor-title'},series.exhaustedTask.title),
+        taskSeriesDetails(series,series.exhaustedTask,store.token(),taskOperationContext()),close));
+      dialog.showModal();
+    };
+    return button;
+  }));
 }
 const calendarDateLabel=new Intl.DateTimeFormat('ja-JP',{timeZone:'UTC',month:'long',day:'numeric',weekday:'short'});
 const calendarShortDate=new Intl.DateTimeFormat('ja-JP',{timeZone:'UTC',month:'numeric',day:'numeric'});
@@ -131,9 +273,29 @@ function calendarWeek(days,bars,today,isReadOnly){
 }
 function calendar(){
   const grid=calendarGrid(),first=grid[0].date,last=grid.at(-1).date;
-  const {status,result}=currentCalendar(first,last),days=result?.days||grid,today=dateKey(),weeks=[];
+  const {status,result}=currentCalendar(first,last),today=dateKey(),weeks=[];
   const snapshot=store.state||state;
   const items=new Map((result?snapshot.items:[]).map(item=>[item.id,item]));
+  let days=result?.days||grid;
+  if(result&&snapshot.version===4){
+    if(calendarTaskProjection?.result!==result||calendarTaskProjection.snapshot!==snapshot){
+      const virtualByDay=new Map(days.map(day=>[day.date,{count:0,top:[]}]));
+      const start=days.find(day=>day.enabled)?.date,end=days.findLast(day=>day.enabled)?.date;
+      if(start&&end)for(const occurrence of virtualTaskOccurrences(snapshot,start,end)){
+        const day=virtualByDay.get(occurrence.due),item=items.get(occurrence.itemId);
+        day.count++;
+        if(day.top.length<2)day.top.push({id:item.id,kind:'task',title:item.title});
+      }
+      const projected=days.map(day=>{
+        const {count,top}=virtualByDay.get(day.date);
+        if(!count)return day;
+        const entries=[...day.top,...top].slice(0,2);
+        return {...day,top:entries,hasTask:true,totalCount:day.totalCount+count,hiddenCount:day.totalCount+count-entries.length};
+      });
+      calendarTaskProjection={snapshot,result,days:projected};
+    }
+    days=calendarTaskProjection.days;
+  }
   const isReadOnly=entry=>!!entry.warning||isProtectedItem(snapshot,items.get(entry.id));
   for(let i=0;i<days.length;i+=7){
     const week=days.slice(i,i+7);
@@ -224,7 +386,9 @@ function home(due,someday,row){
     pageButton('前へ','previous',pageNumber===1,()=>agendaCursors.pop()),
     h('span',{id:'agenda-page-position',role:'status'},pageNumber+'ページ'+(next?'':'（最終）')),
     pageButton('次へ','next',!next,()=>agendaCursors.push(next)));
-  const selectedTasks=due.filter(task=>task.due===selected).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
+  const virtual=validDate(selected)?[...virtualTaskOccurrences(state,selected,selected)]:[];
+  const selectedTasks=[...due.filter(task=>task.due===selected).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0),...virtual];
+  const tasksById=new Map(due.map(task=>[task.id,task]));
   const otherTasks=due.filter(task=>task.due!==selected);
   if(taskPageDay!==selected){taskPageDay=selected;taskPage=1;}
   const lastTaskPage=Math.max(1,Math.ceil(selectedTasks.length/TASK_PAGE_SIZE));
@@ -244,8 +408,10 @@ function home(due,someday,row){
     h('span',{id:'task-page-position',role:'status'},taskPage+' / '+lastTaskPage+'ページ'),
     taskPageButton('次へ','next',1,taskPage===lastTaskPage));
   return [calendar(),h('section',{class:'agenda'},h('div',{class:'section-title'},h('h2',{},selected===dateKey()?'今日':fmt(selected,{month:'short',day:'numeric'}),h('span',{},'の予定')),h('span',{class:'count'},(pagination?'このページ ':'')+rows.length+'件')),rows.length?rows.map(eventRow):h('div',{class:'empty'},'予定のない、余白のある一日。',h('br'),h('small',{},'＋追加から予定を入れられます')),pagination),
-    selectedTasks.length&&h('section',{class:'tasks selected-date-tasks'},h('h2',{},'選択日が期限のタスク',h('span',{class:'count'},selectedTasks.length+'件')),visibleTasks.map(row),taskPagination),
+    selectedTasks.length&&h('section',{class:'tasks selected-date-tasks'},h('h2',{},'選択日が期限のタスク',h('span',{class:'count'},selectedTasks.length+'件')),visibleTasks.map(task=>
+      task.id?row(task):virtualTaskRow(task,tasksById.get(task.itemId))),taskPagination),
     h('section',{class:'tasks'},h('div',{class:'section-title due-title'},h('h2',{},'期限のあるタスク',h('span',{class:'count'},due.length+'件')),textButton('すべて見る ›',{class:'due-button','data-view':'due'})),otherTasks.length?otherTasks.slice(0,5).map(row):empty(selectedTasks.length?'選択日以外に期限付きタスクはありません':'期限のあるタスクはありません')),
+    exhaustedTaskList(),
     h('button',{class:'someday-card','data-view':'someday'},h('span',{class:'someday-symbol'},'☷'),h('span',{},h('strong',{},'いつかやる'),h('small',{},'思いついたことを、ひとまずここに。')),h('span',{class:'count'},someday.length),h('span',{},'›')),textButton('✓ 完了したタスクを見る',{class:'history-link action-card','data-view':'history'})];
 }
 const intro=(eyebrow,title,description)=>h('div',{class:'page-intro'},h('span',{class:'eyebrow'},eyebrow),h('h2',{},title),h('p',{},description));
@@ -259,7 +425,7 @@ function historyView(){
     conflicts.has(record.seriesId)&&h('small',{},'現行回と旧完了履歴に矛盾があるため復元を停止しています'),
     mappingConflicts.has(record.seriesId)&&h('small',{},'周期変更後の例外の対応先を確認できないため復元を停止しています')),
     record.task&&!record.restoredAt&&textButton('未完了に戻す',{class:'restore','data-restore':record.id,'data-blocked-occurrence':conflicts.has(record.seriesId)||mappingConflicts.has(record.seriesId)?'':null})));
-  return [intro('LOOK HOW FAR YOU’VE COME','完了したタスク','完了履歴は削除期限を設けず端末内に保存します。'),hint('繰り返しの復元は、現在の未完了1件に統合し最新期限を維持します。'),h('label',{class:'history-toggle'},h('input',{type:'checkbox',id:'all-history',checked:showAllHistory}),' 90日より前の履歴も表示'),h('section',{class:'tasks'},rows.length?rows:empty((showAllHistory?'':'直近90日に')+'完了したタスクはありません'))];
+  return [intro('LOOK HOW FAR YOU’VE COME','完了したタスク','完了履歴は削除期限を設けず端末内に保存します。'),hint(state.version===4?'完了を取り消すと、元の期限を持つ単発タスクとして戻ります。':'繰り返しの復元は、現在の未完了1件に統合し最新期限を維持します。'),h('label',{class:'history-toggle'},h('input',{type:'checkbox',id:'all-history',checked:showAllHistory}),' 90日より前の履歴も表示'),h('section',{class:'tasks'},rows.length?rows:empty((showAllHistory?'':'直近90日に')+'完了したタスクはありません'))];
 }
 function removalPanel(){
   if(!NOTIFICATIONS_ENABLED||window.location.origin!==TEST_ORIGIN)return null;
@@ -332,8 +498,18 @@ function bind(){
   const calendarRoot=$('#schedule-calendar');
   if(calendarRoot)bindCalendar(calendarRoot);
   if($('[data-today]'))$('[data-today]').onclick=()=>{selected=clampDate(dateKey());render();};
-  document.querySelectorAll('[data-complete]').forEach(button=>button.onclick=async()=>{if(await mutate(draft=>complete(draft,button.dataset.complete))){render();notify('タスクを完了しました');}});
-  document.querySelectorAll('[data-restore]').forEach(button=>button.onclick=async()=>{if(await mutate(draft=>restore(draft,button.dataset.restore))){render();notify('未完了に戻しました。繰り返しは現在の1件に統合します');}});
+  document.querySelectorAll('[data-complete]').forEach(button=>button.onclick=async()=>{
+    const item=state.items.find(task=>task.id===button.dataset.complete);
+    if(!item)return;
+    const ok=state.version===4?await saveTaskOperation({kind:'complete',itemId:item.id,due:item.due,
+      ...(item.repeat==='none'?{}:taskSlotRef(item))}):await mutate(draft=>complete(draft,item.id));
+    if(ok)notify('タスクを完了しました');
+  });
+  document.querySelectorAll('[data-restore]').forEach(button=>button.onclick=async()=>{
+    const historyId=button.dataset.restore;
+    const ok=state.version===4?await saveTaskOperation({kind:'undo-completion',historyId}):await mutate(draft=>restore(draft,historyId));
+    if(ok)notify('未完了に戻しました');
+  });
   document.querySelectorAll('[data-pin]').forEach(button=>button.onclick=async()=>{if(await mutate(draft=>{const task=draft.items.find(item=>item.id===button.dataset.pin);task.pinned=!task.pinned;}))render();});
   document.querySelectorAll('[data-edit]').forEach(button=>button.onclick=()=>{
     const item=state.items.find(item=>item.id===button.dataset.edit);
@@ -344,9 +520,11 @@ function bind(){
   if($('#search'))$('#search').oninput=event=>{const position=event.target.selectionStart;search=event.target.value;render();$('#search').focus();try{$('#search').setSelectionRange(position,position);}catch{}};
   if($('#all-history'))$('#all-history').onchange=event=>{showAllHistory=event.target.checked;render();};
 }
-function openEditor(original=null,occurrence=null){
+function openEditor(original=null,occurrence=null,preferredScope=null){
   if(storageBlocked&&(!original||store.status!=='migration-required'))return;
   let entryBase=store.token();
+  const taskContext=taskOperationContext();
+  const detachedOrigin=state.version===4&&original?.type==='task'?taskOrigin(original.id):null;
   const dialog=$('#editor');
   const session={isNew:!original,usedImport:false,rebase(){entryBase=store.token();}};
   dialog.entrySession=session;
@@ -381,9 +559,12 @@ function openEditor(original=null,occurrence=null){
     const select=(name,options)=>h('select',{name},options.map(([value,label,selected])=>h('option',{value,selected},label)));
     const dateInput=name=>input(name,data.allDay?(name==='end'?previousLocalDate(data.end.slice(0,10)):data.start.slice(0,10)):data[name],{type:data.allDay?'date':'datetime-local',step:data.allDay?1:600,min:MIN_DATE+(data.allDay?'':'T00:00'),max:data.allDay?MAX_DATE:name==='end'?MAX_EVENT_END:MAX_DATE+'T23:59',required:true});
     const fields=type==='event'?[h('label',{class:'toggle-row'},'終日',h('input',{name:'allDay',type:'checkbox',checked:data.allDay})),h('label',{},'開始',dateInput('start')),h('label',{},'終了',dateInput('end')),hint(data.allDay?'終了日を含みます':'24時間表記 · 通常は10分単位')]:[h('label',{},'期限 ',h('span',{class:'optional'},'任意'),input('due',data.due||'',{type:'date',min:MIN_DATE,max:MAX_DATE})),hint('名称だけでも保存できます。期限なしは「いつかやる」へ。')];
-    const repeat=select('repeat',Object.entries(REPEATS).filter(([key])=>!data.exceptionDate||key==='none').map(([key,label])=>[key,label,data.repeat===key]));
+    const repeat=select('repeat',Object.entries(type==='task'&&state.version===4?TASK_REPEATS:REPEATS)
+      .filter(([key])=>(!data.exceptionDate||key==='none')&&(!detachedOrigin||key==='none'))
+      .map(([key,label])=>[key,label,data.repeat===key]));
     const details=h('details',{},h('summary',{},'詳細設定'),h('label',{},'繰り返し',repeat),type==='event'&&h('label',{class:'toggle-row'},'1分単位で入力',h('input',{type:'checkbox',id:'minute-step'})),hint('毎月・毎年は基準日を維持し、存在しない日は月末にします。日付は2000〜2100年、予定は最大366日間です。'));
-    const range=original&&original.repeat!=='none'?h('label',{},'繰り返しの変更範囲',select('scope',[['one','今回だけ',!noNext],['all','すべて',noNext]])):null;
+    const allByDefault=preferredScope==='all'||noNext;
+    const range=original&&original.repeat!=='none'?h('label',{},'繰り返しの変更範囲',select('scope',[['one','今回だけ',!allByDefault],['all','すべて',allByDefault]])):null;
     const deleteRange=original?.exceptionDate?[h('label',{},'削除の範囲',select('deleteScope',[['one','この例外予定だけ',true],['all','元シリーズとすべての例外予定',false]])),hint('保存はこの例外予定だけを変更します。元シリーズとの関連付けは維持します。')]:null;
     const supportsNotification=NOTIFICATIONS_ENABLED&&window.location.origin===TEST_ORIGIN&&type==='event'&&data.repeat==='none'&&data.eventSeriesId===undefined&&data.exceptionDate===undefined;
     const setting=notificationSettings(data);
@@ -403,6 +584,18 @@ function openEditor(original=null,occurrence=null){
     }
     const form=h('form',{id:'entry-form'},h('div',{class:'sheet-handle'}),h('div',{class:'sheet-heading'},h('h2',{id:'editor-title'},original?'編集':'新しく追加'),textButton('×',{type:'button',class:'close',id:'close','aria-label':'閉じる'})),importEntry,h('label',{class:'title-input'},h('span',{},'名称'),input('title',data.title,{maxlength:160,required:true,placeholder:type==='event'?'どんな予定？':'やることをひとつ'})),h('div',{class:'entry-fields'},fields,details,range,deleteRange,notification,h('p',{id:'form-error',class:'error',role:'alert'})),h('div',{class:'sheet-bottom'},!original&&h('div',{class:'segment type-switch'},textButton('予定',{type:'button','data-type':'event','aria-pressed':type==='event'}),textButton('タスク',{type:'button','data-type':'task','aria-pressed':type==='task'})),h('button',{class:'save',type:'submit'},original?'変更を保存':'保存する',h('span',{},'✓')),original&&textButton('この項目を削除',{type:'button',class:'delete',id:'delete'})));
     replace(dialog,form);
+    if(type==='task'&&original&&state.version===4){
+      const series=taskSeriesFor(original),origin=detachedOrigin,fields=form.querySelector('.entry-fields');
+      const extra=taskSeriesDetails(series,original,entryBase,taskContext);
+      if(extra)fields.append(extra);
+      if(origin?.itemId||origin?.exhaustedTask){
+        const exception=origin.exceptions.find(value=>value.taskId===original.id);
+        const due=taskOccurrenceDate(origin,exception.slotNo);
+        const cancel=textButton('個別変更を取り消す',{type:'button',disabled:!due||due<taskContext.day||exception.originalDue<taskContext.day});
+        cancel.onclick=async()=>{if(await reinstateTask(origin,exception,entryBase,taskContext))dialog.close();};
+        fields.append(cancel);
+      }
+    }
     if(noNext)form.querySelector('.entry-fields').prepend(h('p',{class:'hint'},'対応範囲内に次回なし。期限や繰り返しを変更できます。'));
     function capture(){
       const values=new FormData(form);data.title=values.get('title');data.repeat=values.get('repeat');
@@ -420,7 +613,7 @@ function openEditor(original=null,occurrence=null){
     }
     if($('#event-notify-enabled'))$('#event-notify-enabled').onchange=()=>{$('#event-notify-at').disabled=!$('#event-notify-enabled').checked;};
     $('#close').onclick=()=>dialog.close();
-    document.querySelectorAll('[data-type]').forEach(button=>button.onclick=()=>{try{capture();type=button.dataset.type;if(!data.start)Object.assign(data,defaults(selected),{allDay:false});draw();}catch(error){$('#form-error').textContent=error.message;}});
+    document.querySelectorAll('[data-type]').forEach(button=>button.onclick=()=>{try{capture();type=button.dataset.type;if(type==='event'&&data.repeat==='month-end')data.repeat='none';if(!data.start)Object.assign(data,defaults(selected),{allDay:false});draw();}catch(error){$('#form-error').textContent=error.message;}});
     if(type==='event'){
       const timeControls=data.allDay?null:enhanceTimeFields(form);
       form.elements.start.onchange=()=>{
@@ -451,6 +644,12 @@ function openEditor(original=null,occurrence=null){
         assertTarget(state.items);
         const deletionScope=scope(),expected=JSON.stringify(state.items.find(item=>item.id===original.id));
         if(!await confirmDeletion(original,deletionScope,occurrence))return;
+        if(state.version===4&&original.type==='task'&&(original.repeat!=='none'||detachedOrigin)){
+          const command=original.repeat==='none'?{kind:'remove-detached',itemId:original.id}:
+            {kind:deletionScope==='one'?'omit':'remove-series',...taskSlotRef(original)};
+          if(await saveTaskOperation(command,entryBase,taskContext))dialog.close();
+          return;
+        }
         if(await mutate(draft=>{
           assertTarget(draft.items);
           if(JSON.stringify(draft.items.find(item=>item.id===original.id))!==expected)throw Error('項目が変更されました。開き直してから削除してください');
@@ -475,6 +674,19 @@ function openEditor(original=null,occurrence=null){
           item.anchorMonth=keepTaskAnchor?(original.anchorMonth??dueMonth):dueMonth;
         }
         validateItem(item);
+        if(type==='task'&&state.version===4&&(item.repeat!=='none'||original?.repeat&&original.repeat!=='none'||detachedOrigin)){
+          let command;
+          if(original?.repeat&&original.repeat!=='none'){
+            const ref=taskSlotRef(original);
+            command=one?{kind:'detach',...ref,title:item.title,newDue:item.due}:
+              {kind:'edit-series',...ref,title:item.title,newDue:item.due,repeat:item.repeat};
+            if(!one&&(item.repeat!==original.repeat||item.due!==original.due)&&
+              await chooseTaskAction('系列全体を変更',`新しい初回期限 ${item.due||'なし'}。完了履歴と独立タスクは保持します。`,[['save','変更する']])!=='save')return;
+          }else if(detachedOrigin)command={kind:'edit-detached',itemId:original.id,title:item.title,newDue:item.due};
+          else command={kind:'add-series',itemId:original?.id,title:item.title,due:item.due,repeat:item.repeat};
+          if(await saveTaskOperation(command,entryBase,taskContext))dialog.close();
+          return;
+        }
         if(one){item={...item,id:newId(),repeat:'none',excluded:[]};delete item.seriesId;}
         else if(original&&original.repeat!=='none'&&type==='event'&&current){
           if(item.start===current.start&&item.end===current.end&&item.allDay===original.allDay){
@@ -494,6 +706,7 @@ function openEditor(original=null,occurrence=null){
 }
 $('#editor').addEventListener('click',event=>{if(event.target===$('#editor')){const rect=event.target.getBoundingClientRect();if(event.clientY<rect.top||event.clientX<rect.left||event.clientX>rect.right)event.target.close();}});
 async function refreshAndRoll(){
+  scheduleDateRefresh();
   const editor=$('#editor'),initialSession=editor.open?editor.entrySession:null;
   const generation=++editorReadGeneration;
   calendarRefreshes++;
@@ -510,7 +723,7 @@ async function refreshAndRoll(){
     calendarReadFailed=false;
     readFailed=store.status!=='ready';
     if(revision!==store.revision){
-      $('#delete-confirm').close('cancel');
+      cancelTaskChoice();
       if(editor.open&&!editor.entrySession?.usedImport&&
         (editor.entrySession===initialSession||!editor.entrySession?.isNew))editor.close();
     }
@@ -527,9 +740,19 @@ async function refreshAndRoll(){
   }
   updateApp();
 }
+function scheduleDateRefresh(){
+  clearTimeout(dayRefreshTimer);
+  const now=new Date(),next=new Date(now);
+  refreshClock=taskOperationContext(now);
+  next.setHours(24,0,0,0);
+  dayRefreshTimer=setTimeout(refreshAndRoll,Math.max(100,next.getTime()-now.getTime()));
+  dayRefreshTimer?.unref?.();
+}
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshAndRoll();});
 window.addEventListener('focus',()=>{
-  if(calendarTimeZone!==new Intl.DateTimeFormat().resolvedOptions().timeZone)updateCalendar();
+  const context=taskOperationContext();
+  if(refreshClock.day!==context.day||refreshClock.zone!==context.zone)refreshAndRoll();
+  else if(calendarTimeZone!==context.zone)updateCalendar();
   batchImport.changed();
 });
 window.addEventListener('storage',event=>{
@@ -542,6 +765,7 @@ const bootResult=await bootNotificationStore(store,()=>window.location.hash);
 calendarBooting=false;
 if(!bootResult.ok)notify(bootResult.message);
 updateApp();
+if(store.upgradeV4)scheduleDateRefresh();
 
 if(NOTIFICATIONS_ENABLED){
   window.addEventListener('hashchange',()=>connectionUI.receiveLocation());

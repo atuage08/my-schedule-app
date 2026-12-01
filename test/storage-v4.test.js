@@ -37,7 +37,7 @@ function legacy(version=1){
 }
 
 const active='{"version":1,"phase":"active"}';
-function fixture(raw=serializeState(legacy()),{activated=false}={}){
+function fixture(raw=serializeState(legacy()),{activated=false,clock=now}={}){
   const values=new Map([[STORAGE_KEY,activated?serializeState(legacy()):raw],[REMOVAL_KEY,removalRaw]]),writes=[],hooks={};
   if(activated){values.set(V4_STATE_KEY,active);if(raw!==null)values.set(V4_STORAGE_KEY,raw);}
   let lock=Promise.resolve();
@@ -52,7 +52,7 @@ function fixture(raw=serializeState(legacy()),{activated=false}={}){
     lock=result.catch(()=>{});
     return result;
   }};
-  const makeStore=()=>new ScheduleStore({storage,locks,now,upgradeV4:true});
+  const makeStore=()=>new ScheduleStore({storage,locks,now:clock,upgradeV4:true});
   return {values,writes,hooks,storage,locks,store:makeStore(),makeStore};
 }
 
@@ -83,6 +83,65 @@ test('a missing old key with legacy backup metadata can be explicitly recovered 
   assert.equal(f.storage.getItem(META_KEY),oldMeta);
   assert.equal(parseState(f.storage.getItem(V4_STORAGE_KEY)).version,4);
   assert.equal(f.storage.getItem(V4_STATE_KEY),active);
+});
+
+test('initial recovery permanently retires an approval rejected before journaling on a changed day',async()=>{
+  let crossing=false,reads=0;
+  const f=fixture(null,{clock:()=>crossing&&++reads>=2?new Date(2026,10,13,12):now()});
+  await f.store.refresh();
+  const incoming=await source(legacy(3)),preview=f.store.preview(incoming);
+  const approval={replace:true,emergency:true,quarantine:'skip'};
+  crossing=true;
+  assert.equal((await f.store.restore(preview,approval)).reason,'date');
+  assert.deepEqual(f.writes,[]);
+  crossing=false;
+  assert.equal((await f.store.restore(preview,approval)).reason,'conflict');
+  assert.deepEqual(f.writes,[]);
+  const latest=f.store.preview(incoming);
+  assert.equal((await f.store.restore(latest,{replace:false})).reason,'approval');
+  assert.equal((await f.store.restore(latest,approval)).ok,true);
+});
+
+test('initial recovery invalidates a replaced candidate and a detected external storage change',async()=>{
+  const f=fixture(null);
+  await f.store.refresh();
+  const older=f.store.preview(await source(legacy())),nextSource=await source(legacy(2));
+  const latest=f.store.preview(nextSource);
+  const approval={replace:true,emergency:true,quarantine:'skip'};
+  assert.equal((await f.store.restore(older,approval)).reason,'conflict');
+  assert.deepEqual(f.writes,[]);
+  f.values.set(STORAGE_KEY,serializeState(legacy(3)));
+  assert.equal((await f.store.restore(latest,approval)).reason,'conflict');
+  f.values.delete(STORAGE_KEY);
+  assert.equal((await f.store.restore(latest,approval)).reason,'conflict');
+  assert.deepEqual(f.writes,[]);
+  await f.store.refresh();
+  assert.equal((await f.store.restore(f.store.preview(nextSource),approval)).ok,true);
+});
+
+test('initial recovery cannot reuse approval after a timezone change during journaling',async()=>{
+  const original=process.env.TZ;
+  try{
+    process.env.TZ='UTC';
+    const f=fixture(null,{clock:()=>new Date('2026-11-12T09:00:00Z')});
+    await f.store.refresh();
+    const incoming=await source(legacy()),preview=f.store.preview(incoming);
+    const approval={replace:true,emergency:true,quarantine:'skip'};
+    f.hooks.afterWrite=key=>{if(key===V4_STATE_KEY)process.env.TZ='Asia/Tokyo';};
+    assert.equal((await f.store.restore(preview,approval)).reason,'date');
+    assert.equal(f.storage.getItem(V4_STORAGE_KEY),null);
+    const journal=f.storage.getItem(V4_STATE_KEY);
+    assert.equal(JSON.parse(journal).phase,'pending');
+    f.hooks.afterWrite=null;
+    process.env.TZ='UTC';
+    assert.equal((await f.store.restore(preview,approval)).reason,'conflict');
+    assert.equal(f.storage.getItem(V4_STATE_KEY),journal);
+    assert.equal(f.storage.getItem(V4_STORAGE_KEY),null);
+    assert.equal((await f.store.endMigration({confirmed:true})).ok,true);
+    assert.equal((await f.store.restore(f.store.preview(incoming),approval)).ok,true);
+  }finally{
+    if(original===undefined)delete process.env.TZ;else process.env.TZ=original;
+  }
 });
 
 test('an interrupted sample attempt can be ended before a newly arrived legacy source is approved',async()=>{
@@ -169,9 +228,10 @@ test('a replaced rule at the same slot preserves deleted and detached exceptions
   assert.equal((await f.store.restore(preview,{replace:true})).ok,true);
   const reopened=f.makeStore();
   await reopened.refresh();
-  assert.deepEqual(reopened.state.taskSeries,[series]);
+  const rolledSeries={...series,currentSlot:3};
+  assert.deepEqual(reopened.state.taskSeries,[rolledSeries]);
   assert.deepEqual(reopened.state.items.at(-1),detached);
-  assert.equal(reopened.state.items[1].due,current.base);
+  assert.equal(reopened.state.items[1].due,'2026-12-02');
   const wrongCurrent=structuredClone(data);
   wrongCurrent.items[1].due=old.base;
   assert.throws(()=>serializeState(wrongCurrent),/発生回・関連情報/);
@@ -188,7 +248,7 @@ test('a replaced rule at the same slot preserves deleted and detached exceptions
   const incoming=new File([JSON.stringify({format:'my-schedule-backup',formatVersion:4,exportedAt:now().toISOString(),
     data:changedCadence})],'fictional-mapping.json');
   assert.deepEqual((await readBackupFile(incoming)).data,changedCadence);
-  assert.deepEqual(reopened.state.taskSeries,[series]);
+  assert.deepEqual(reopened.state.taskSeries,[rolledSeries]);
 });
 
 for(const version of [1,2,3])test('v'+version+' boot migration preserves every legacy field and exact archived bytes',async()=>{
@@ -243,7 +303,9 @@ test('v4 validates sparse rules, current slot, detached items and a consumed the
   }
   const f=fixture(serializeState(data),{activated:true});
   await f.store.refresh();
-  assert.equal((await f.store.rollover()).committed,false);
+  assert.equal((await f.store.rollover()).committed,true);
+  assert.equal(f.store.state.taskSeries[0].currentSlot,4);
+  assert.deepEqual(f.store.state.history,data.history);
   assert.equal((await f.store.mutate(d=>{d.items[1].title='架空の変更';})).ok,false);
   assert.equal((await f.store.mutate(d=>{d.taskSeries=[];})).ok,false);
   assert.equal((await f.store.mutate(d=>{d.items[0].title='架空の通常編集';})).ok,true);
