@@ -348,7 +348,7 @@ export class ScheduleStore{
       this._adopt(current);throw error('conflict');
     }
   }
-  _write(raw,{recovery=false}={}){
+  _write(raw,{recovery=false,taskClock}={}){
     if(this.protection)return {ok:false,committed:false,reason:'unverified',message:messages.unverified};
     // Called only inside the common write lock, after the current baseline check.
     // Never overwrite or discard an earlier preimage to make room for a migration.
@@ -366,6 +366,10 @@ export class ScheduleStore{
     }
     try{
       this._check(this.token());
+      if(taskClock){
+        const current=taskOperationContext(this.now());
+        if(taskClock.day!==current.day||taskClock.zone!==current.zone)throw error('date');
+      }
     }catch(cause){
       const reason=cause.reason||'blocked';
       return {ok:false,committed:false,reason,message:messages[reason]};
@@ -461,10 +465,10 @@ export class ScheduleStore{
         assertBasicMutation(this.state,draft);
         if(serializeState(draft)===this.raw)return {ok:true,committed:false,verified:true};
         draft.saveRevision=newId();
-        const result=this._write(serializeState(draft));
+        const result=this._write(serializeState(draft),{taskClock:context});
         if(result.ok&&request.kind!=='rollover'){this.engagedInSession=true;result.warning=this._metadata(meta=>({...meta,engaged:true}));}
         return result;
-      }catch(cause){return {ok:false,reason:cause.code||'task-operation',message:cause.message,duplicates:cause.duplicates};}
+      }catch(cause){return {ok:false,reason:cause.reason||cause.code||'task-operation',message:cause.message,duplicates:cause.duplicates};}
     });
   }
   removalStatus(){try{return {entries:readRemovals(this.storage).value.entries,unavailable:false};}catch{return {entries:[],unavailable:true};}}

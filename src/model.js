@@ -107,12 +107,28 @@ function firstOnOrAfter(t, today, completed = new Set()) {
   return nextTaskSlot(t.due,t.repeat,indexNear(t.due,today,t.repeat),day,month,
     date=>date>=today&&!t.excluded.includes(date)&&!completed.has(date));
 }
+export function validDueTime(value){
+  return typeof value==='string'&&/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
+}
+export function compareTaskDeadlines(a,b){
+  return a.due.localeCompare(b.due)||(a.dueTime??'24:00').localeCompare(b.dueTime??'24:00');
+}
+export function taskOverdue(task,now=new Date()){
+  if(!task.due)return false;
+  const day=dateKey(now),time=pad(now.getHours())+':'+pad(now.getMinutes());
+  return task.due<day||task.due===day&&task.dueTime!==undefined&&(task.dueTime<time||task.dueTime===time&&(now.getSeconds()>0||now.getMilliseconds()>0));
+}
+function updateDueTime(task,dueTime){
+  if(dueTime===undefined)delete task.dueTime;
+  else task.dueTime=dueTime;
+}
 export function validateItem(x) {
   if (!x || !idValid(x.id) || typeof x.title !== 'string' || !x.title.trim() || x.title.length > 160) throw Error('名称を1〜160文字で入力してください');
-  knownKeys(x,['id','title','type','start','end','allDay','due','pinned','repeat','excluded','anchorDay','anchorMonth','seriesId','eventSeriesId','exceptionDate','notification']);
+  knownKeys(x,['id','title','type','start','end','allDay','due','dueTime','pinned','repeat','excluded','anchorDay','anchorMonth','seriesId','eventSeriesId','exceptionDate','notification']);
   if ([x.start,x.end].some(value=>value!==undefined&&(typeof value!=='string'||value.length>16))) throw Error('日時の形式が不正です');
   if ((x.due!==undefined&&x.due!==null&&!validDate(x.due)) || (x.pinned!==undefined&&typeof x.pinned!=='boolean') || (x.allDay!==undefined&&typeof x.allDay!=='boolean')) throw Error('項目の補助データが不正です');
   if (!['event','task'].includes(x.type)) throw Error('項目の形式が不正です');
+  if(Object.hasOwn(x,'dueTime')&&(x.type!=='task'||!validDate(x.due)||!validDueTime(x.dueTime)))throw Error('期限時刻は期限日と24時間表記の時分を指定してください');
   if(x.type==='task')checkTaskRepeat(x.repeat,x.due);else checkRepeat(x.repeat);
   if (!Array.isArray(x.excluded) || x.excluded.length > LIMITS.excluded || x.excluded.some(d=>!validDate(d)) || new Set(x.excluded).size !== x.excluded.length) throw Error('除外日が不正または多すぎます');
   if (x.type === 'event') {
@@ -163,6 +179,8 @@ export function validateState(s) {
   if(s.version===3||Object.hasOwn(s,'notificationLink'))validateLink(s.notificationLink);
   if(s.version<4&&(s.items.some(item=>item?.repeat==='month-end')||s.history.some(entry=>entry?.task?.repeat==='month-end')))
     throw Error('毎月末のタスクには保存形式v4が必要です');
+  if(s.version<4&&(s.items.some(item=>item&&Object.hasOwn(item,'dueTime'))||s.history.some(entry=>entry?.task&&Object.hasOwn(entry.task,'dueTime'))))
+    throw Error('期限時刻には保存形式v4が必要です');
   s.items.forEach(validateItem);
 
   if(s.version===1&&s.items.some(item=>Object.hasOwn(item,'notification')))throw Error('通知設定には保存形式v2が必要です');
@@ -470,7 +488,7 @@ export function taskRecurrences(state, today = dateKey()) {
   }
   return results;
 }
-export function* virtualTaskOccurrences(state,first,last,onlySeries) {
+export function* virtualTaskOccurrences(state,first,last,onlySeries,enabledDays) {
   if(!validDate(first)||!validDate(last)||first>last)throw Error('発生回の表示範囲が不正です');
   if(state.version!==4)return;
   const trackedIds=new Set(state.taskSeries.map(entry=>entry.seriesId));
@@ -503,7 +521,7 @@ export function* virtualTaskOccurrences(state,first,last,onlySeries) {
       for(let slotNo=start;slotNo<end;slotNo++){
         const due=recurrenceDate(rule.base,rule.repeat,slotNo-rule.fromSlot,rule.anchorDay,rule.anchorMonth,baseDay);
         if(due===null||due>last)break;
-        if(due<first||!validDate(due)||excluded.has(due)||exceptionsBySlot.has(slotNo)||historyBySlot?.has(slotNo))continue;
+        if(due<first||!(enabledDays?enabledDays.has(due):validDate(due))||excluded.has(due)||exceptionsBySlot.has(slotNo)||historyBySlot?.has(slotNo))continue;
         yield {seriesId,itemId,slotNo,due,ruleGeneration:rule.generation,blocked:blocked||legacyDates?.has(due)===true};
       }
     }
@@ -543,17 +561,38 @@ function setTaskOccurrence(state,series,task,occurrence){
   task.anchorDay=occurrence.rule.anchorDay;
   task.anchorMonth=occurrence.rule.anchorMonth;
 }
-function advanceTaskOccurrence(state,series,task,first,{rollover=false}={}){
-  const next=virtualTaskOccurrences(state,first,MAX_DATE,series.seriesId);
-  for(const occurrence of next){
-    if(occurrence.blocked){
-      if(rollover)return;
-      throw Error('旧完了履歴または規則との対応を確認してください');
+const taskOccurrenceConflict='旧完了履歴または規則との対応を確認してください';
+function checkTaskSuccessor(series,next){
+  if(next.blocked)return {kind:'blocked',message:taskOccurrenceConflict};
+  if(!validSlot(next.slotNo))
+    return {kind:'blocked',message:'後続回の発生番号が保存上限を超えるため、系列の繰り越しを停止しています'};
+  const occurrence=occurrenceAt(series,next.slotNo);
+  if(!occurrence||occurrence.due!==next.due||occurrence.rule.generation!==next.ruleGeneration)
+    return {kind:'blocked',message:taskOccurrenceConflict};
+  return {kind:'next',occurrence:{...next,rule:occurrence.rule}};
+}
+function findTaskSuccessor(state,series,task,first,{includeElapsed=false}={}){
+  if(legacyOccurrenceConflicts(state).get(series.seriesId)?.has(task.due)||taskRuleMappingConflicts(state).has(series.seriesId))
+    return {kind:'blocked',message:taskOccurrenceConflict};
+  const next=virtualTaskOccurrences(state,first,MAX_DATE,series.seriesId).next().value;
+  if(next)return checkTaskSuccessor(series,next);
+  let successor={kind:'final'};
+  if(includeElapsed&&task.due<first){
+    // At the range limit even the last remaining successor may be overdue.
+    for(const occurrence of virtualTaskOccurrences(state,task.due,first,series.seriesId)){
+      successor=checkTaskSuccessor(series,occurrence);
+      if(successor.kind==='blocked')break;
     }
-    setTaskOccurrence(state,series,task,{...occurrence,rule:taskRuleAt(series.rules,occurrence.slotNo)});
+  }
+  return successor;
+}
+function advanceTaskOccurrence(state,series,task,first,{rollover=false}={}){
+  const successor=findTaskSuccessor(state,series,task,first,{includeElapsed:rollover});
+  if(successor.kind==='blocked'){
+    if(!rollover)throw Error(successor.message);
     return;
   }
-  if(!rollover)setTaskOccurrence(state,series,task,null);
+  if(successor.kind==='next'||!rollover)setTaskOccurrence(state,series,task,successor.occurrence);
 }
 function taskOccurrenceTarget(state,command){
   let series=state.taskSeries.find(entry=>entry.seriesId===command.seriesId);
@@ -566,7 +605,7 @@ function taskOccurrenceTarget(state,command){
   if(!task||!occurrence||occurrence.due!==command.due)throw Error('対象の発生回を確認できません');
   const old=legacyOccurrenceConflicts(state).get(series.seriesId);
   if(old?.has(task.due)||old?.has(occurrence.due)||taskRuleMappingConflicts(state).has(series.seriesId))
-    throw Error('旧完了履歴または規則との対応を確認してください');
+    throw Error(taskOccurrenceConflict);
   return {series,task,occurrence};
 }
 export function taskOperationContext(now=new Date()){
@@ -587,14 +626,15 @@ function checkTaskDuplicate(state,title,due,currentId,origin,decision){
     .map(item=>{
       if(item.repeat==='none'){
         const origin=detached.get(item.id);
-        return {kind:origin?'detached':'task',title,due,itemId:item.id,origin};
+        return {kind:origin?'detached':'task',title,due,...(item.dueTime?{dueTime:item.dueTime}:{}),itemId:item.id,origin};
       }
       const seriesId=item.seriesId||item.id;
-      return {kind:'current',title,due,seriesId,slotNo:seriesById.get(seriesId)?.currentSlot??0};
+      return {kind:'current',title,due,...(item.dueTime?{dueTime:item.dueTime}:{}),seriesId,slotNo:seriesById.get(seriesId)?.currentSlot??0};
     });
   for(const {seriesId,itemId,slotNo} of virtualTaskOccurrences(state,due,due)){
-    if((seriesId!==origin?.seriesId||slotNo!==origin?.slotNo)&&items.get(itemId).title===title)
-      duplicates.push({kind:'virtual',title,due,seriesId,slotNo});
+    const item=items.get(itemId);
+    if((seriesId!==origin?.seriesId||slotNo!==origin?.slotNo)&&item.title===title)
+      duplicates.push({kind:'virtual',title,due,...(item.dueTime?{dueTime:item.dueTime}:{}),seriesId,slotNo});
   }
   if(decision?.remove){
     const selected=duplicates.find(target=>target.due===decision.remove.due&&target.seriesId===decision.remove.seriesId&&
@@ -670,9 +710,15 @@ function completeTaskOccurrence(state,command,now){
     return;
   }
   const series=trackCurrentTask(state,task);
-    if(!series||command.slotNo!==series.currentSlot)throw Error('現行の発生回を確認してください');
+  if(!series||command.slotNo!==series.currentSlot||command.seriesId!==undefined&&command.seriesId!==series.seriesId)
+    throw Error('現行の発生回を確認してください');
   const {occurrence}=taskOccurrenceTarget(state,{...command,seriesId:series.seriesId});
-  advanceTaskOccurrence(state,series,task,dateKey(now));
+  const day=dateKey(now),overdue=task.due<day;
+  const successor=findTaskSuccessor(state,series,task,day,{includeElapsed:overdue});
+  if(successor.kind==='blocked')throw Error(successor.message);
+  if(overdue&&successor.kind==='next')
+    throw Object.assign(Error('期限が変わりました。最新の発生回を確認してください'),{code:'date'});
+  setTaskOccurrence(state,series,task,successor.occurrence);
   entry.occurrence={seriesId:series.seriesId,slotNo:command.slotNo};
   entry.ruleGeneration=occurrence.rule.generation;
   state.history.push(entry);
@@ -695,6 +741,7 @@ export function applyTaskOccurrenceOperation(state,command,now){
       throw Error('独立タスクは元の発生回との関連を保持します');
     Object.assign(task,{title:typeof command.title==='string'?command.title.trim():'',due:command.due,repeat:command.repeat,
       anchorDay:Number(command.due.slice(8)),anchorMonth:Number(command.due.slice(5,7))});
+    if(Object.hasOwn(command,'dueTime'))updateDueTime(task,command.dueTime);
     if(command.itemId===undefined)state.items.push(task);
     const series=trackCurrentTask(state,task);
     if(!series)throw Error('繰り返し系列のIDまたは初回期限を確認できません');
@@ -713,6 +760,7 @@ export function applyTaskOccurrenceOperation(state,command,now){
       const duplicate=newDue!==null?checkTaskDuplicate(state,title,newDue,item.id,null,duplicateDecision):null;
       removeTaskDuplicate(state,duplicate,now);
       Object.assign(item,{title,due:newDue});
+      if(newDue===null||Object.hasOwn(command,'dueTime'))updateDueTime(item,newDue===null?undefined:command.dueTime);
     }
     return;
   }
@@ -722,6 +770,7 @@ export function applyTaskOccurrenceOperation(state,command,now){
     if(slotNo!==series.currentSlot)throw Error('現行の発生回を確認してください');
     task.title=typeof command.title==='string'?command.title.trim():'';
     const {newDue,repeat}=command;
+    if(newDue===null||Object.hasOwn(command,'dueTime'))updateDueTime(task,newDue===null?undefined:command.dueTime);
     if(newDue===task.due&&repeat===task.repeat)return;
     if(task.excluded.length)throw Error('旧形式による除外日との対応を確認してください');
     checkTaskRepeat(repeat,newDue);
@@ -790,7 +839,9 @@ export function applyTaskOccurrenceOperation(state,command,now){
     removeTaskDuplicate(state,duplicate,now);
     if(series.currentSlot===null||slotNo<series.currentSlot)throw Error('重複の削除後に元の発生回を確認できません');
     taskId=newId();
-    state.items.push({id:taskId,type:'task',title,due:command.newDue,repeat:'none',excluded:[],pinned:false});
+    const detached={id:taskId,type:'task',title,due:command.newDue,repeat:'none',excluded:[],pinned:false};
+    updateDueTime(detached,Object.hasOwn(command,'dueTime')?command.dueTime:task.dueTime);
+    state.items.push(detached);
   }
   series.exceptions.push({slotNo,kind:taskId?'detached':'deleted',originalDue:occurrence.due,
     originalRuleGeneration:occurrence.rule.generation,taskId});
@@ -953,11 +1004,15 @@ export function eventOccurrences(item, first, last) {
 
 const CALENDAR_PRIORITY={'multi-day':0,timed:1,task:2,'all-day':3};
 function compareCalendarEntries(a,b){
-  const byKind=CALENDAR_PRIORITY[a.kind]-CALENDAR_PRIORITY[b.kind];
-  if(byKind)return byKind;
-  if(a.start!==b.start)return a.start<b.start?-1:1;
-  if(a.occurrenceDate!==b.occurrenceDate)return a.occurrenceDate<b.occurrenceDate?-1:1;
-  return a.id===b.id?0:a.id<b.id?-1:1;
+  if(a.rank!==b.rank)return a.rank-b.rank;
+  const left=a.entry,right=b.entry;
+  if(left.kind==='multi-day'){
+    if(a.startDay!==b.startDay)return a.startDay-b.startDay;
+    if(left.end!==right.end)return left.end>right.end?-1:1;
+  }
+  if(left.start!==right.start)return left.start<right.start?-1:1;
+  if(a.slot!==b.slot)return a.slot<b.slot?-1:1;
+  return left.id===right.id?0:left.id<right.id?-1:1;
 }
 function keepCalendarEntry(top,entry){
   if(!top[0]||compareCalendarEntries(entry,top[0])<0){
@@ -968,13 +1023,27 @@ function keepCalendarEntry(top,entry){
 
 // Dates are inclusive grid bounds. Keep nominal cells, including disabled
 // cells at the supported limits or on a day missing in the local timezone.
-function* calendarSummarySteps(items, first, last, incremental=false){
+export function calendarMonthGrid(month){
+  if(typeof month!=='string'||!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)||
+    month<MIN_DATE.slice(0,7)||month>MAX_DATE.slice(0,7))throw Error('表示する月が不正です');
+  const [year,number]=month.split('-').map(Number),start=calendarOrdinal(month+'-01');
+  const offset=new Date(start*DAY).getUTCDay();
+  const length=Math.ceil((offset+monthLastDay(year,number))/7)*7;
+  return Array.from({length},(_,index)=>{
+    const date=calendarDate(start-offset+index);
+    return {date,enabled:validDate(date)};
+  });
+}
+export function calendarSwipeDirection(dx,dy){
+  return Math.abs(dx)>=45&&Math.abs(dx)>Math.abs(dy)*1.5?(dx<0?1:-1):0;
+}
+function* calendarSummarySteps(items, first, last, incremental=false,{sunday=false,marksOnly=false,state}={}){
   const gridDate=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)&&
     calendarDate(calendarOrdinal(value))===value;
   if(!Array.isArray(items)||items.length>LIMITS.items||!gridDate(first)||!gridDate(last))
     throw Error('カレンダーの表示範囲が不正です');
   const origin=calendarOrdinal(first),length=calendarOrdinal(last)-origin+1;
-  if(length<1||length>42)throw Error('カレンダーの表示範囲が不正です');
+  if(length<1||length>(marksOnly?366:42))throw Error('カレンダーの表示範囲が不正です');
   const days=Array.from({length},(_,i)=>{
     const date=calendarDate(origin+i);
     return {date,enabled:validDate(date),totalCount:0,top:[],hiddenCount:0,hasWarning:false,hasEvent:false,hasTask:false};
@@ -984,9 +1053,11 @@ function* calendarSummarySteps(items, first, last, incremental=false){
   if(!firstValid)return {days,bars};
 
   const counts=new Int32Array(length+1),warnings=new Int32Array(length+1),tasks=new Int32Array(length+1);
+  const markedEvents=new Uint8Array(length);
+  let unmarkedEvents=marksOnly?days.filter(day=>day.enabled).length:0;
   // Store top candidates on disjoint tree intervals. Long events covering
   // the whole grid compete at the root once, without visiting every day.
-  const tree=Array.from({length:4*length},()=>[]);
+  const tree=marksOnly?[]:Array.from({length:4*length},()=>[]);
   function addCandidate(node,left,right,from,to,entry){
     if(from<=left&&right<=to){keepCalendarEntry(tree[node],entry);return;}
     const mid=Math.floor((left+right)/2);
@@ -996,11 +1067,34 @@ function* calendarSummarySteps(items, first, last, incremental=false){
   function record(entry,startDay,endDay,count=1,second=null){
     const from=Math.max(0,startDay-origin),to=Math.min(length,endDay-origin+1);
     if(from>=to)return;
+    if(marksOnly&&entry.kind!=='task'){
+      for(let index=from;index<to;index++){
+        if(days[index].enabled&&!markedEvents[index]){
+          markedEvents[index]=1;
+          unmarkedEvents--;
+        }
+      }
+      return;
+    }
     counts[from]+=count;counts[to]-=count;
     if(entry.warning){warnings[from]+=count;warnings[to]-=count;}
     if(entry.kind==='task'){tasks[from]++;tasks[to]--;}
-    addCandidate(1,0,length,from,to,entry);
-    if(second)addCandidate(1,0,length,from,to,second);
+    if(!marksOnly){
+      const rank=entry.kind==='task'&&entry.dueTime?CALENDAR_PRIORITY.timed:CALENDAR_PRIORITY[entry.kind];
+      const slot=entry.occurrenceDate??'';
+      addCandidate(1,0,length,from,to,{entry,rank,startDay,slot});
+      if(second)addCandidate(1,0,length,from,to,{entry:second,rank,startDay,slot});
+    }
+  }
+  if(state?.version===4){
+    const byId=new Map(items.map(item=>[item.id,item]));
+    const enabledDays=new Set(days.filter(day=>day.enabled).map(day=>day.date));
+    for(const occurrence of virtualTaskOccurrences(state,firstValid,lastValid,undefined,enabledDays)){
+      if(incremental)yield;
+      const item=byId.get(occurrence.itemId),due=calendarOrdinal(occurrence.due);
+      if(marksOnly){const index=due-origin;counts[index]++;counts[index+1]--;tasks[index]++;tasks[index+1]--;continue;}
+      record({id:item.id,title:item.title,kind:'task',start:occurrence.due+'T'+(item.dueTime??'00:00'),due:occurrence.due,dueTime:item.dueTime,occurrenceDate:null,virtual:occurrence},due,due);
+    }
   }
   const ids=new Set(),patterns=new Map();
   for(const item of items){
@@ -1011,7 +1105,7 @@ function* calendarSummarySteps(items, first, last, incremental=false){
     if(item.type!=='event'){
       if(item.due&&item.due>=firstValid&&item.due<=lastValid){
         const due=calendarOrdinal(item.due);
-        record({id:item.id,title:item.title,kind:'task',start:item.due+'T00:00',due:item.due,occurrenceDate:null},due,due);
+        record({id:item.id,title:item.title,kind:'task',start:item.due+'T'+(item.dueTime??'00:00'),due:item.due,dueTime:item.dueTime,occurrenceDate:null},due,due);
       }
       continue;
     }
@@ -1027,52 +1121,60 @@ function* calendarSummarySteps(items, first, last, incremental=false){
   }
   // The projected start dates are shared across schedules, even when their
   // clock times differ. The cache covers the grid and its bounded lookback.
-  const slotDays=new Map();
+  const slotDays=new Map(),dayOrdinals=new Map();
+  const ordinalFor=day=>{
+    if(!dayOrdinals.has(day))dayOrdinals.set(day,calendarOrdinal(day));
+    return dayOrdinals.get(day);
+  };
   const localDay=number=>{
     if(!slotDays.has(number))slotDays.set(number,localCalendarDate(number));
     return slotDays.get(number);
   };
   for(const group of patterns.values()){
+    if(marksOnly&&!unmarkedEvents)break;
     if(incremental)yield;
     for(const event of eventsInRange(group.first,firstValid,lastValid,{includeWarnings:true,localDay,incremental})){
       if(!event){yield;continue;}
-      const startDay=calendarOrdinal(event.start.slice(0,10));
+      const startDay=ordinalFor(event.start.slice(0,10));
       // A clock warning identifies the affected start day only; it has no
       // reliable projected end. Other warnings keep the known interval.
       const endDay=event.warning==='clock'?startDay:
-        calendarOrdinal(event.end.slice(0,10))-Number(event.end.endsWith('T00:00'));
+        ordinalFor(event.end.slice(0,10))-Number(event.end.endsWith('T00:00'));
       const entry={id:event.id,title:event.title,kind:endDay>startDay?'multi-day':event.allDay?'all-day':'timed',
         start:event.start,end:event.warning==='clock'?null:event.end,occurrenceDate:event.exceptionDate??event.occurrence};
       if(event.warning)Object.assign(entry,{warning:event.warning,storedStart:event.storedStart,storedEnd:event.storedEnd});
       const second=group.second?{...entry,id:group.second.id,title:group.second.title}:null;
       record(entry,startDay,endDay,group.count,second);
+      if(marksOnly&&!unmarkedEvents)break;
     }
   }
   function collect(node,left,right,parent){
     const top=tree[node];
     for(const entry of parent)keepCalendarEntry(top,entry);
-    if(right-left===1){if(days[left].enabled)days[left].top=top;return;}
+    if(right-left===1){if(days[left].enabled)days[left].top=top.map(({entry})=>entry);return;}
     const mid=Math.floor((left+right)/2);
     collect(node*2,left,mid,top);collect(node*2+1,mid,right,top);
   }
-  collect(1,0,length,[]);
+  if(!marksOnly)collect(1,0,length,[]);
 
   let total=0,warningCount=0,taskCount=0,previousBars=new Map();
   for(const [index,day] of days.entries()){
     total+=counts[index];warningCount+=warnings[index];taskCount+=tasks[index];
     const activeBars=new Map();
     if(day.enabled){
+      day.hasTask=taskCount>0;
+      day.hasEvent=marksOnly?Boolean(markedEvents[index]):total>taskCount;
+      if(marksOnly)continue;
       day.totalCount=total;day.hiddenCount=total-day.top.length;day.hasWarning=warningCount>0;
-      day.hasEvent=total>taskCount;day.hasTask=taskCount>0;
       const ordinalDay=origin+index;
-      const column=((ordinalDay+3)%7+7)%7; // Monday is column 0.
+      const column=((ordinalDay+(sunday?4:3))%7+7)%7;
       for(const entry of day.top){
         if(entry.kind!=='multi-day')continue;
         let bar=column===0?null:previousBars.get(entry);
         if(bar){bar.lastDay=day.date;bar.lastColumn=column;}
         else{
           bar={entry,weekStart:calendarDate(ordinalDay-column),firstDay:day.date,lastDay:day.date,
-            firstColumn:column,lastColumn:column};
+            firstColumn:column,lastColumn:column,continuation:day.date>entry.start.slice(0,10)};
           bars.push(bar);
         }
         activeBars.set(entry,bar);
@@ -1083,21 +1185,32 @@ function* calendarSummarySteps(items, first, last, incremental=false){
   return {days,bars};
 }
 
-export function calendarSummary(items,first,last){
-  return calendarSummarySteps(items,first,last).next().value;
+export function calendarSummary(items,first,last,options){
+  return calendarSummarySteps(items,first,last,false,options).next().value;
 }
 
-export async function calendarSummaryAsync(items,first,last,{signal,sliceMs=5}={}){
-  const work=calendarSummarySteps(items,first,last,true);
-  for(;;){
-    // A timer returns control to the browser between slices.
-    await new Promise(resolve=>setTimeout(resolve,0));
-    signal?.throwIfAborted();
-    const deadline=performance.now()+sliceMs;
-    do{
-      const step=work.next();
-      if(step.done)return step.value;
-    }while(performance.now()<deadline);
+export async function calendarSummaryAsync(items,first,last,{signal,sliceMs=5,...options}={}){
+  const work=calendarSummarySteps(items,first,last,true,options);
+  // A posted task yields for input and painting without the nested timer clamp.
+  const channel=typeof window!=='undefined'&&typeof MessageChannel==='function'?new MessageChannel():null;
+  const yieldTask=channel?()=>new Promise(resolve=>{
+    channel.port1.onmessage=()=>resolve();
+    channel.port2.postMessage(null);
+  }):()=>new Promise(resolve=>setTimeout(resolve,0));
+  try{
+    for(;;){
+      signal?.throwIfAborted();
+      await yieldTask();
+      signal?.throwIfAborted();
+      const deadline=performance.now()+sliceMs;
+      do{
+        const step=work.next();
+        if(step.done)return step.value;
+      }while(performance.now()<deadline);
+    }
+  }finally{
+    channel?.port1.close();
+    channel?.port2.close();
   }
 }
 
@@ -1109,11 +1222,11 @@ export function createCalendarSummaryRequests(onChange,calculate=calendarSummary
     active=null;
     if(clear)cache.clear();
   }
-  function request(items,first,last,nextRevision,nextTimeZone){
+  function request(items,first,last,nextRevision,nextTimeZone,options){
     if(revision!==nextRevision||timeZone!==nextTimeZone){
       cancel(true);revision=nextRevision;timeZone=nextTimeZone;
     }
-    const key=first+'/'+last;
+    const key=first+'/'+last+(options?.sunday?'/sunday':'')+(options?.marksOnly?'/marks':'');
     if(active?.key===key)return active;
     cancel();
     if(cache.has(key)){
@@ -1124,7 +1237,7 @@ export function createCalendarSummaryRequests(onChange,calculate=calendarSummary
     }
     const controller=new AbortController(),number=++requestNumber;
     active={key,status:'loading',controller,number};
-    calculate(items,first,last,{signal:controller.signal}).then(result=>{
+    calculate(items,first,last,{signal:controller.signal,...options}).then(result=>{
       if(active?.number!==number||controller.signal.aborted)return;
       cache.set(key,result);
       if(cache.size>4)cache.delete(cache.keys().next().value);
@@ -1169,17 +1282,17 @@ export function agendaPage(items, day, after=null){
   const last=rows.at(-1);
   return {rows,next:heads.length?{start:last.start,id:last.id}:null};
 }
-export function dueGroups(tasks, today=dateKey()) {
+export function dueGroups(tasks, today=dateKey(), now=new Date()) {
   if (!validDate(today)) throw Error('日付が範囲外です');
   const groups=new Map(['期限超過','今日','今後7日以内','それ以降'].map(label=>[label,[]]));
   const end=addDays(today,7);
   for (const task of tasks) {
     validateItem(task);
     if (task.type!=='task' || !task.due) continue;
-    const label=task.due<today?'期限超過':task.due===today?'今日':task.due<=end?'今後7日以内':'それ以降';
+    const label=task.due<today||(task.due===today&&today===dateKey(now)&&taskOverdue(task,now))?'期限超過':task.due===today?'今日':task.due<=end?'今後7日以内':'それ以降';
     groups.get(label).push(task);
   }
-  for (const list of groups.values()) list.sort((a,b)=>a.due.localeCompare(b.due));
+  for (const list of groups.values()) list.sort(compareTaskDeadlines);
   return groups;
 }
 // Week and month views use this same bounded, presentation-independent calculation.

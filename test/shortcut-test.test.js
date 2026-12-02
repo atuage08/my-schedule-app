@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {runInNewContext} from 'node:vm';
 import {createDom} from '../src/dom.js';
-import {taskRecurrences} from '../src/model.js';
+import {taskRecurrences,compareTaskDeadlines} from '../src/model.js';
 
 // Exercise the actual rendering and bound click handler without booting the
 // app, reading browser storage, or navigating to a real custom protocol.
@@ -31,7 +31,7 @@ function setup(origin){
   const forbidden=new Proxy({},{get(){throw Error('Sensitive API must not be accessed');}});
   runInNewContext(rendering+'\nrender();',{
     ...features,hasResultFragment:()=>false,removalPanel:()=>null,TEST_ORIGIN,createTestPayload,shortcutURL,notify(){throw Error('Unexpected transport error');},document,window:{location},h,replace,$,state:{items:[],history:[]},view:'home',selected:'2026-11-14',home:()=>[],
-    textButton:(text,attributes={})=>h('button',attributes,text),dateKey:()=> '2026-11-14',taskRecurrences,
+    textButton:(text,attributes={})=>h('button',attributes,text),dateKey:()=> '2026-11-14',taskRecurrences,compareTaskDeadlines,
     upgrade:{required:false},lastSaveWarning:'',reminderKind:'none',reminderDismissed:false,storageBlocked:false,processing:false,
     backupUI:{open(){}},localStorage:forbidden,navigator:forbidden,
     setTimeout(){throw Error('No automatic timer allowed');},setInterval(){throw Error('No automatic interval allowed');},
