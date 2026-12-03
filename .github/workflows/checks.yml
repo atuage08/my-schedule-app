@@ -25,7 +25,7 @@ jobs:
       - run: node scripts/test.mjs
       - run: node scripts/build.mjs
       # Preparation only. No deploy-pages action, Pages environment or write permissions.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pages-preview-${{ matrix.os }}-${{ matrix.timezone == 'UTC' && 'utc' || 'tokyo' }}
           path: dist/
