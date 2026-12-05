@@ -1,5 +1,5 @@
 // Fictional data only, isolated loopback browser profile. Never calls Shortcuts.
-import {seed,STORAGE_KEY,dateKey,addDays,nextDate} from '../../src/model.js';
+import {V4_STORAGE_KEY as STORAGE_KEY,dateKey,addDays,nextDate} from '../../src/model.js';
 import {NOTIFICATIONS_ENABLED} from '../../src/features.js';
 import {ScheduleStore} from '../../src/storage.js';
 import {checkBatchImport} from './browser-batch-import.js';
@@ -9,7 +9,6 @@ const verify=(condition,message='Basic UI check failed')=>{if(!condition)throw E
 const saved=()=>JSON.parse(localStorage.getItem(STORAGE_KEY));
 const today=dateKey();
 try{
-  if(sessionStorage.getItem('basic-step')!=='callback')localStorage.setItem(STORAGE_KEY,JSON.stringify(seed(today)));
   await import('../../src/app.js');
   await wait(()=>document.querySelector('#add'));
   if(sessionStorage.getItem('basic-step')==='callback'){
@@ -22,8 +21,9 @@ try{
   }else{
     verify(NOTIFICATIONS_ENABLED===false);
     verify(!document.querySelector('#shortcut-test,#connection-test-open,#connection-panel,.removal-panel'));
+    verify(document.querySelector('[data-mode=month]').getAttribute('aria-pressed')==='true'&&document.querySelectorAll('.day').length>=28);
+    document.querySelector('[data-mode=year]').click();verify(document.querySelectorAll('.year-month').length===12);
     document.querySelector('[data-mode=month]').click();verify(document.querySelectorAll('.day').length>=28);
-    document.querySelector('[data-mode=week]').click();verify(document.querySelectorAll('.day').length===7);
     const rawBeforeHints=localStorage.getItem(STORAGE_KEY);
     const dueButton=document.querySelector('[data-view=due]');
     verify(dueButton.textContent==='すべて見る ›');
@@ -53,6 +53,27 @@ try{
       try{action();}finally{globalThis.Date=actualDate;}
     };
     const openAt=time=>withLocalTime(today+'T'+time,()=>document.querySelector('#add').click());
+    const swipe=(root,dx,dy)=>{
+      for(const [type,property,point] of [['touchstart','touches',{clientX:100,clientY:100}],
+        ['touchend','changedTouches',{clientX:100+dx,clientY:100+dy}]]){
+        const event=new Event(type,{bubbles:true});
+        Object.defineProperty(event,property,{value:[point]});
+        root.dispatchEvent(event);
+      }
+    };
+    for(const [date,rows] of [['2026-02-14',4],['2024-02-29',5],['2026-08-15',6]]){
+      withLocalTime(date+'T12:00',()=>document.querySelector('[data-today]').click());
+      verify(document.querySelectorAll('.calendar-week').length===rows);
+    }
+    const displayedFirst=()=>document.querySelector('#schedule-calendar').dataset.calendarFirst;
+    const swipeOrigin=displayedFirst(),selection=document.querySelector('.agenda h2').textContent;
+    swipe(document.querySelector('#schedule-calendar'),-75,100);
+    verify(displayedFirst()===swipeOrigin);
+    swipe(document.querySelector('#schedule-calendar'),-90,10);
+    verify(displayedFirst()!==swipeOrigin&&document.querySelector('.agenda h2').textContent===selection);
+    swipe(document.querySelector('#schedule-calendar'),90,10);
+    verify(displayedFirst()===swipeOrigin);
+    document.querySelector('[data-today]').click();
     const verifySelection=(startHour,startMinute,endHour,endMinute)=>{
       verify(timeSelect('開始時（24時間）').value===startHour&&timeSelect('終了時（24時間）').value===endHour);
       verify(timeSelect('開始分').value===startMinute&&timeSelect('終了分').value===endMinute);
@@ -86,6 +107,18 @@ try{
     const hint=field=>document.getElementById(field.getAttribute('aria-describedby'));
     setDate(dates[0],'2026-12-31');verify(hint(dates[0]).textContent==='2026/12/31（木）');
     verify(hint(dates[1]).textContent.startsWith(document.querySelector('#entry-form').elements.end.value.slice(0,10).replaceAll('-','/')));
+    const startPicker=()=>document.querySelector('#entry-form .date-picker');
+    document.querySelector('#entry-form .date-picker-toggle').click();
+    verify(startPicker().querySelector('.date-picker-grid span').textContent==='日');
+    const adjacentHoliday=startPicker().querySelector('button[aria-label="2027/01/01（金） 元日"].outside.holiday');
+    verify(getComputedStyle(adjacentHoliday).color==='rgb(164, 56, 56)');
+    adjacentHoliday.click();
+    verifyTimes('2027-01-01T14:30','2027-01-01T15:30');
+    verify(startPicker().querySelector('.date-picker-heading strong').textContent==='2027年 1月');
+    startPicker().querySelector('button[aria-label="前月"]').click();
+    startPicker().querySelector('button[aria-label="2026/12/31（木）"]').click();
+    verifyTimes('2026-12-31T14:30','2026-12-31T15:30');
+    document.querySelector('#entry-form .date-picker-toggle').click();
     const hour=timeSelect('開始時（24時間）'),minute=timeSelect('開始分');
     changeValue(hour,'23');changeValue(minute,'50');
     verifyTimes('2026-12-31T23:50','2027-01-01T00:50');
@@ -120,6 +153,42 @@ try{
     verifyTimes('2027-01-01T12:07','2027-01-01T13:42');
     verifySelection('12','07','13','42');
     document.querySelector('#close').click();verify(localStorage.getItem(STORAGE_KEY)===rawBeforeHints);
+    document.body.dataset.phase2Step='official holidays in month, year and date pickers';
+    for(const day of ['2026-05-06','2026-09-22','2027-03-22']){
+      withLocalTime(day+'T12:00',()=>document.querySelector('[data-today]').click());
+      const cell=document.querySelector('.day[data-day="'+day+'"]');
+      verify(cell.classList.contains('holiday')&&getComputedStyle(cell).color==='rgb(255, 224, 223)');
+      verify(document.querySelector('.agenda .holiday')?.textContent==='休日');
+      verify(![...document.querySelectorAll('.calendar-bar')].some(bar=>bar.textContent==='休日'));
+      document.querySelector('[data-mode=year]').click();
+      const month=document.querySelector('[data-view-month="'+day.slice(0,7)+'"]');
+      const marker=[...month.querySelectorAll('.mini-day.holiday')].find(node=>node.textContent===String(Number(day.slice(8))));
+      verify(marker&&getComputedStyle(marker).color==='rgb(164, 56, 56)');
+      verify(document.querySelectorAll('.year-month').length===12);
+      month.click();
+      document.querySelector('#add').click();
+      document.querySelector('[data-type=task]').click();
+      setDate(editorForm().elements.due,day);
+      document.querySelector('.date-picker-toggle').click();
+      const picker=document.querySelector('.date-picker');
+      const current=picker.querySelector('button[aria-pressed=true].holiday');
+      verify(current?.getAttribute('aria-label').endsWith(' 休日')&&getComputedStyle(current).color==='rgb(255, 224, 223)');
+      swipe(picker,-90,10);
+      verify(!picker.querySelector('button[aria-pressed=true]'));
+      closeEditor();
+    }
+    withLocalTime('2028-02-29T12:00',()=>document.querySelector('[data-today]').click());
+    verify(!document.querySelector('.day[data-day="2028-02-29"]').classList.contains('holiday'));
+    document.querySelector('[data-mode=year]').click();
+    verify(document.querySelector('#schedule-calendar').textContent.includes('2028年の日本の祝日は未登録です。'));
+    verify(!document.querySelector('.mini-day.holiday'));
+    document.querySelector('[data-mode=month]').click();
+    document.querySelector('[data-today]').click();
+    verify(localStorage.getItem(STORAGE_KEY)===rawBeforeHints);
+    verify(performance.getEntriesByType('resource').every(entry=>{
+      const resource=new URL(entry.name,location.href);
+      return !['http:','https:'].includes(resource.protocol)||resource.origin===location.origin;
+    }));
     const addEvent=async(title,setup=()=>{})=>{
       openAt('14:23');const form=editorForm();
       verify(!document.querySelector('#event-notify-enabled,#event-shortcut'));
@@ -147,7 +216,15 @@ try{
     const edited=saved().items.find(item=>item.id===id);
     verify(edited.start===today+'T14:07'&&edited.end===today+'T16:42');
     document.querySelector('[data-edit="'+id+'"]').click();document.querySelector('#delete').click();await wait(()=>document.querySelector('#delete-confirm').open);verify(!document.querySelector('#delete-confirm').textContent.includes('Apple'));
-    document.querySelector('#delete-confirm button[value=delete]').click();await wait(()=>!saved().items.some(i=>i.id===id));verify(saved().version===1);verify(localStorage.getItem('my-schedule.notification-removals.v1')===null);verify(localStorage.getItem('my-schedule.pre-v3.v1')===null);
+    const confirmationPanel=document.querySelector('#delete-confirm'),unchangedBeforeCancel=localStorage.getItem(STORAGE_KEY);
+    const cancelled=new Promise(resolve=>confirmationPanel.addEventListener('close',resolve,{once:true}));
+    confirmationPanel.querySelector('button[value=cancel]').click();
+    document.querySelector('#delete').click();
+    verify(!confirmationPanel.open&&localStorage.getItem(STORAGE_KEY)===unchangedBeforeCancel);
+    await cancelled;
+    document.querySelector('#delete').click();
+    await wait(()=>confirmationPanel.open);
+    document.querySelector('#delete-confirm button[value=delete]').click();await wait(()=>!saved().items.some(i=>i.id===id));verify(saved().version===4);verify(localStorage.getItem('my-schedule.notification-removals.v1')===null);verify(localStorage.getItem('my-schedule.pre-v3.v1')===null);
     const series=await addEvent('架空の繰り返し予定',form=>{
       form.elements.repeat.value='weekly';
       changeValue(timeSelect('開始時（24時間）'),'12');
@@ -291,14 +368,17 @@ try{
       jumpTo(day);
       const activeDay=()=>document.querySelector('.day[aria-pressed=true]')?.dataset.day;
       const cell=()=>document.querySelector('.day[data-day="'+day+'"]');
-      for(const mode of ['week','month']){
-        document.querySelector('[data-mode='+mode+']').click();
-        await wait(()=>document.querySelector('#schedule-calendar[data-calendar-status="ready"]'));
-        const disabled=document.querySelector('.day:disabled');
-        verify(!!disabled&&activeDay()===day&&!!cell().querySelector('.event-mark'));
-        disabled.click();
-        verify(activeDay()===day);
-      }
+      await wait(()=>document.querySelector('#schedule-calendar[data-calendar-status="ready"]'));
+      const disabled=document.querySelector('.day:disabled');
+      verify(!!disabled&&activeDay()===day&&!!cell().querySelector('.event-mark'));
+      disabled.click();
+      verify(activeDay()===day);
+      document.querySelector('[data-mode=year]').click();
+      await wait(()=>document.querySelector('#schedule-calendar[data-calendar-status="ready"]'));
+      const month=document.querySelector('[data-view-month="'+day.slice(0,7)+'"]');
+      verify(!!month.querySelector('.event-mark'));
+      month.click();
+      verify(activeDay()===day);
       document.querySelector('[data-edit="'+id+'"]').click();
       verifyTimes(day+'T10:00',id==='max-event'?'2101-01-01T00:00':day+'T11:00');closeEditor();
       document.querySelector('#add').click();
@@ -332,7 +412,7 @@ try{
     const boundarySaved=saved().items.find(item=>item.id==='max-event');
     verify(boundarySaved.title==='範囲端の予定・名称のみ変更'&&boundarySaved.start==='2100-12-31T10:00'&&boundarySaved.end==='2101-01-01T00:00');
     verify(JSON.stringify(saved().items.find(item=>item.id==='legacy-anchor'))===JSON.stringify(JSON.parse(beforeLimits).items.find(item=>item.id==='legacy-anchor')));
-    document.querySelector('[data-mode=week]').click();
+    document.querySelector('[data-mode=month]').click();
     document.querySelector('[data-today]').click();
     document.body.dataset.phase2Step='agenda pagination';
     const beforePages=localStorage.getItem(STORAGE_KEY);
@@ -394,13 +474,19 @@ try{
     const gridTask=(id,title,due)=>({id,title,type:'task',due,repeat:'none',excluded:[],pinned:false});
     const longTitle='読みやすく省略する長い架空の予定 <b>文字</b>';
     sample.items.push(
+      gridEvent('grid-holiday-a','架空の祝日の予定 A','2027-01-01T09:00','2027-01-01T10:00'),
+      gridEvent('grid-holiday-b','架空の祝日の予定 B','2027-01-01T11:00','2027-01-01T12:00'),
+      gridTask('grid-holiday-task','架空の祝日のタスク','2027-01-01'),
       gridEvent('grid-a','架空の複数日 A','2027-01-03T10:00','2027-01-07T00:00'),
       gridEvent('grid-b','架空の複数日 B','2027-01-05T10:00','2027-01-09T00:00'),
       gridEvent('grid-c','架空の複数日 C','2027-01-06T10:00','2027-01-10T00:00'),
       gridEvent('grid-timed',longTitle,'2027-01-04T09:00','2027-01-04T10:00'),
       gridTask('grid-hidden','架空の非表示タスク','2027-01-04'),
       gridTask('grid-visible','架空の表示タスク','2027-01-09'),
+      {...gridTask('grid-future','架空の遠方の繰り返し','2027-01-17'),repeat:'monthly'},
     );
+    sample.taskSeries.push({seriesId:'grid-future',itemId:'grid-future',currentSlot:0,exceptions:[],
+      rules:[{fromSlot:0,base:'2027-01-17',repeat:'monthly',anchorDay:17,anchorMonth:1,generation:'grid-rule'}]});
     const gridRaw=JSON.stringify(sample);
     localStorage.setItem(STORAGE_KEY,gridRaw);
     window.dispatchEvent(new StorageEvent('storage',{key:STORAGE_KEY}));
@@ -409,35 +495,57 @@ try{
     const gridDay=day=>document.querySelector('.day[data-day="'+day+'"]');
     const gridWeek=()=>gridDay('2027-01-04').closest('.calendar-week');
     await wait(ready);
+    const newYear=gridDay('2027-01-01');
+    verify(newYear.classList.contains('holiday')&&newYear.getAttribute('aria-label').includes('3件'));
+    const newYearColumn=Array.from(newYear.closest('.calendar-week').querySelectorAll('.calendar-day')).indexOf(newYear)+1;
+    verify(newYear.closest('.calendar-week').querySelector('[data-calendar-start="'+newYearColumn+'"].calendar-more')?.textContent==='＋1件');
     const monday=gridDay('2027-01-04');
-    verify(monday.querySelector('.calendar-entry-title').textContent===longTitle&&!monday.querySelector('b'));
-    verify(monday.querySelector('.calendar-entry-time').textContent==='09:00');
-    verify(monday.querySelector('.calendar-more').textContent==='+1件'&&!!monday.querySelector('.task-mark'));
+    const timedBar=()=>gridWeek().querySelector('[data-calendar-start="2"].calendar-entry-timed');
+    verify(timedBar().textContent==='09:00 '+longTitle&&!timedBar().querySelector('b'));
+    const more=column=>gridWeek().querySelector('.calendar-more[data-calendar-start="'+column+'"]');
+    verify(more(2).textContent==='＋1件'&&!!monday.querySelector('.task-mark'));
     verify(monday.getAttribute('aria-label').includes('3件')&&monday.getAttribute('aria-label').includes('期限付きタスクあり'));
     const barSpec=()=>[...gridWeek().querySelectorAll('.calendar-bar')].map(bar=>
       [bar.textContent,bar.dataset.calendarStart,bar.dataset.calendarEnd,bar.dataset.calendarLane].join(':'));
-    const expectedWeek=['架空の複数日 A:1:4:1','架空の複数日 B:2:6:2','架空の複数日 C:4:7:1'];
+    const expectedWeek=['架空の複数日 A:1:5:1','架空の複数日 B:3:7:2','架空の複数日 C:5:8:1','09:00 '+longTitle+':2:3:2','架空の表示タスク:7:8:2'];
     verify(barSpec().join('|')===expectedWeek.join('|'));
-    verify(gridDay('2027-01-06').querySelector('.calendar-more').textContent==='+1件');
-    verify(gridDay('2027-01-09').querySelector('.calendar-entry-title').textContent==='架空の表示タスク');
+    verify(more(4).textContent==='＋1件');
+    const taskBar=()=>gridWeek().querySelector('.calendar-entry-task[data-calendar-start="7"]');
+    verify(taskBar().textContent==='架空の表示タスク'&&getComputedStyle(taskBar()).backgroundColor==='rgb(255, 242, 223)');
+    verify(getComputedStyle(timedBar()).backgroundColor==='rgb(234, 242, 255)');
     verify(document.querySelectorAll('.selected-date-tasks [data-edit="grid-hidden"]').length===1&&
-      document.querySelectorAll('[data-edit="grid-hidden"]').length===1);
-    document.querySelector('[data-mode=month]').click();
+      document.querySelectorAll('[data-edit="grid-hidden"]').length>=1);
+    document.querySelector('[data-mode=year]').click();
+    await wait(ready);
+    verify(document.querySelectorAll('.year-month').length===12&&!document.querySelector('.calendar-bar'));
+    const newYearMini=[...document.querySelectorAll('[data-view-month="2027-01"] .mini-day.holiday')]
+      .find(day=>day.textContent==='1');
+    const number=document.createRange();
+    number.selectNode(newYearMini.firstChild);
+    const marks=newYearMini.querySelector('.day-marks');
+    verify(marks.querySelector('.event-mark')&&marks.querySelector('.task-mark')&&
+      number.getBoundingClientRect().bottom<=marks.getBoundingClientRect().top+1);
+    const december=()=>document.querySelector('[data-view-month="2027-12"]');
+    verify(december().querySelectorAll('.mini-day .task-mark').length===1);
+    swipe(document.querySelector('#schedule-calendar'),-90,10);
+    verify(!!document.querySelector('[data-view-month="2028-12"]'));
+    swipe(document.querySelector('#schedule-calendar'),90,10);
+    await wait(ready);
+    verify(!!december());
+    document.querySelector('[data-view-month="2027-01"]').click();
     await wait(ready);
     verify(barSpec().join('|')===expectedWeek.join('|'));
-    document.querySelector('[data-mode=week]').click();verify(!!ready());
+    const scrollPosition=scrollY;more(2).click();
+    verify(scrollY===scrollPosition&&gridDay('2027-01-04').getAttribute('aria-pressed')==='true');
     const thursday=gridDay('2027-01-07');
     thursday.scrollIntoView({block:'center'});
     await new Promise(resolve=>requestAnimationFrame(resolve));
     const columnBox=thursday.getBoundingClientRect();
     const barBox=gridWeek().querySelectorAll('.calendar-bar')[1].getBoundingClientRect();
     const hitTarget=document.elementFromPoint(columnBox.left+columnBox.width/2,barBox.top+barBox.height/2);
-    const hit=hitTarget?.closest('[data-day]');
-    verify(hit===thursday,'Bar did not pass pointer input to its day: '+JSON.stringify({
-      hit:hitTarget?.className,day:hit?.dataset.day,top:barBox.top,dayTop:columnBox.top,scrollY,viewport:innerHeight
-    }));
-    hit.click();
-    verify(gridDay('2027-01-07').getAttribute('aria-pressed')==='true'&&!!ready());
+    verify(hitTarget?.closest('.calendar-bar')===gridWeek().querySelectorAll('.calendar-bar')[1]);
+    hitTarget.dispatchEvent(new MouseEvent('click',{bubbles:true,detail:1,clientX:columnBox.left+columnBox.width/2}));
+    verify(gridDay('2027-01-07').getAttribute('aria-pressed')==='true'&&editorForm().elements.title.value==='架空の複数日 B');closeEditor();
     document.querySelector('#add').click();
     verifyTimes('2027-01-07T12:00','2027-01-07T13:00');closeEditor();
     verify(localStorage.getItem(STORAGE_KEY)===gridRaw);
@@ -468,38 +576,47 @@ try{
     document.body.dataset.phase2Step='selected task pagination and refresh focus';
     const taskDay='2027-01-04',oneTaskDay='2027-01-05',emptyTaskDay='2027-01-06';
     const tasks=Array.from({length:51},(_,i)=>gridTask('page-task-'+String(i).padStart(2,'0'),'架空タスク '+i,taskDay));
+    const sizeCases=[['2027-01-10',5],['2027-01-11',6]];
+    const sizeTasks=sizeCases.flatMap(([due,size])=>Array.from({length:size},(_,index)=>gridTask('size-'+size+'-'+index,'架空の件数確認 '+index,due)));
     const events=Array.from({length:51},(_,i)=>gridEvent('page-event-'+String(i).padStart(2,'0'),'架空予定 '+i,taskDay+'T10:00',taskDay+'T11:00'));
-    const taskData={version:1,items:[...tasks.reverse(),...events,gridTask('one-task','架空の別日タスク',oneTaskDay),
+    const taskData={...JSON.parse(beforeCalendar),items:[...tasks.reverse(),...sizeTasks,...events,gridTask('one-task','架空の別日タスク',oneTaskDay),
       gridTask('overdue-task','架空の期限超過タスク','2000-01-01')],history:[]};
     const taskRaw=JSON.stringify(taskData);
     const taskRows=()=>[...document.querySelectorAll('.selected-date-tasks [data-edit]')];
-    const taskPosition=()=>document.querySelector('#task-page-position')?.textContent;
-    const taskNext=()=>document.querySelector('[data-task-page=next]');
+    const taskToggle=()=>document.querySelector('[data-task-expand]');
     const calendarStatus=document.querySelector('#calendar-announcement');
     localStorage.setItem(STORAGE_KEY,taskRaw);
     window.dispatchEvent(new StorageEvent('storage',{key:STORAGE_KEY}));
     jumpTo(taskDay);
-    await wait(()=>!!ready()&&taskRows().length===50);
-    verify(taskPosition()==='1 / 2ページ'&&taskRows()[0].dataset.edit==='page-task-00'&&taskRows().at(-1).dataset.edit==='page-task-49');
+    await wait(()=>!!ready()&&taskRows().length===5);
+    verify(taskToggle().textContent==='残り46件を表示'&&taskRows()[0].dataset.edit==='page-task-50'&&taskRows().at(-1).dataset.edit==='page-task-46');
     document.querySelector('[data-agenda-page=next]').click();
-    taskNext().click();
-    verify(taskPosition()==='2 / 2ページ'&&taskRows().length===1&&taskRows()[0].dataset.edit==='page-task-50');
+    taskToggle().click();
+    verify(taskToggle().textContent==='折りたたむ'&&taskRows().length===51&&taskRows().at(-1).dataset.edit==='page-task-00');
     verify(document.querySelector('#agenda-page-position').textContent==='2ページ（最終）');
-    document.querySelector('[data-task-page=previous]').click();
-    verify(taskRows()[0].dataset.edit==='page-task-00'&&document.querySelector('#agenda-page-position').textContent==='2ページ（最終）');
-    taskNext().click();
-    gridDay(oneTaskDay).click();verify(taskRows().length===1&&taskRows()[0].dataset.edit==='one-task'&&!taskNext());
-    gridDay(emptyTaskDay).click();verify(taskRows().length===0&&!taskNext());
-    gridDay(taskDay).click();verify(taskPosition()==='1 / 2ページ');
+    taskToggle().click();
+    verify(taskRows().length===5&&document.querySelector('#agenda-page-position').textContent==='2ページ（最終）');
+    taskToggle().click();
+    gridDay(oneTaskDay).click();verify(taskRows().length===1&&taskRows()[0].dataset.edit==='one-task'&&!taskToggle());
+    gridDay(emptyTaskDay).click();verify(taskRows().length===0&&!taskToggle());
+    for(const [due,size] of sizeCases){
+      gridDay(due).click();
+      verify(taskRows().length===5&&(!taskToggle()||taskToggle().textContent==='残り1件を表示'));
+      if(size===6){
+        taskToggle().click();verify(taskRows().length===6);
+        taskToggle().click();verify(taskRows().length===5);
+      }else verify(!taskToggle());
+    }
+    gridDay(taskDay).click();verify(taskToggle().textContent==='残り46件を表示');
     verify(localStorage.getItem(STORAGE_KEY)===taskRaw);
-    taskNext().click();
+    taskToggle().click();
     taskRows()[0].click();verify(editorForm().elements.title.value==='架空タスク 50');
     await saveTitle(editorForm(),'架空の最終ページ編集');
-    verify(taskPosition()==='2 / 2ページ'&&taskRows()[0].textContent.includes('架空の最終ページ編集'));
+    verify(taskToggle().getAttribute('aria-expanded')==='true'&&taskRows()[0].textContent.includes('架空の最終ページ編集'));
     document.querySelector('.selected-date-tasks [data-complete]').click();
     await wait(()=>saved().history.some(item=>item.sourceId==='page-task-50')&&taskRows().length===50&&!!ready());
-    verify(!taskNext()&&!taskPosition()&&taskRows()[0].dataset.edit==='page-task-00'&&taskRows().at(-1).dataset.edit==='page-task-49');
-    verify(gridDay(taskDay).getAttribute('aria-label').includes('101件')&&gridDay(taskDay).querySelector('.calendar-more').textContent==='+99件');
+    verify(taskToggle().getAttribute('aria-expanded')==='true'&&taskRows()[0].dataset.edit==='page-task-49'&&taskRows().at(-1).dataset.edit==='page-task-00');
+    verify(gridDay(taskDay).getAttribute('aria-label').includes('101件')&&more(2).textContent==='＋99件');
     verify(!!document.querySelector('[data-complete=overdue-task]'));
     document.querySelector('[data-view=due]').click();
     const overdue=document.querySelector('[data-complete=overdue-task]');
@@ -542,12 +659,17 @@ try{
     localStorage.setItem(STORAGE_KEY,beforeCalendar);
     window.dispatchEvent(new StorageEvent('storage',{key:STORAGE_KEY}));
     document.querySelector('[data-today]').click();
-    document.querySelector('[data-mode=week]').click();
+    document.querySelector('[data-mode=month]').click();
     await wait(()=>!!ready()&&!saved().items.some(item=>item.id==='page-task-00'));
     document.body.dataset.phase2Step='remaining basic regressions';
     document.querySelector('#add').click();document.querySelector('[data-type=task]').click();let form=document.querySelector('#entry-form');form.elements.title.value='架空の繰り返しタスク';form.elements.due.value=today;form.elements.repeat.value='weekly';form.requestSubmit();await wait(()=>!document.querySelector('#editor').open);
     const task=saved().items.find(i=>i.title==='架空の繰り返しタスク');document.querySelector('[data-complete="'+task.id+'"]').click();await wait(()=>saved().history.some(h=>h.sourceId===task.id));verify(saved().items.find(i=>i.id===task.id).due===addDays(today,7));
-    document.querySelector('[data-view=history]').click();const history=saved().history.find(h=>h.sourceId===task.id);document.querySelector('[data-restore="'+history.id+'"]').click();await wait(()=>saved().history.find(h=>h.id===history.id).restoredAt);verify(saved().items.filter(i=>i.id===task.id).length===1);document.querySelector('[data-view=home]').click();
+    document.querySelector('[data-view=history]').click();const history=saved().history.find(h=>h.sourceId===task.id);document.querySelector('[data-restore="'+history.id+'"]').click();await wait(()=>saved().history.find(h=>h.id===history.id).restoredAt);
+    const restoredHistory=saved().history.find(h=>h.id===history.id),restoredTask=saved().items.find(item=>item.id===restoredHistory.restoredItemId);
+    verify(restoredTask?.repeat==='none'&&restoredTask.due===today&&restoredTask.id!==task.id);
+    verify(restoredHistory.occurrence?.slotNo===0&&restoredHistory.ruleGeneration===saved().taskSeries.find(entry=>entry.itemId===task.id).rules[0].generation);
+    verify(saved().items.find(i=>i.id===task.id).due===addDays(today,7));
+    document.querySelector('[data-view=home]').click();
     const beforeRepeatEdit=saved();
     const dueMonth=Number(today.slice(5,7));
     const movingTask={id:'repeat-edit',seriesId:'repeat-edit-series',type:'task',
@@ -562,6 +684,8 @@ try{
     repeatRow().click();form=document.querySelector('#entry-form');
     verify(form.elements.due.value===today);
     form.elements.scope.value='all';form.elements.repeat.value='yearly';form.requestSubmit();
+    await wait(()=>document.querySelector('#delete-confirm').open);
+    document.querySelector('#delete-confirm button[value=save]').click();
     await wait(()=>!document.querySelector('#editor').open);
     const changedRepeat=saved().items.find(item=>item.id===movingTask.id);
     verify(changedRepeat.repeat==='yearly'&&changedRepeat.due===today&&changedRepeat.anchorMonth===dueMonth);
@@ -571,8 +695,61 @@ try{
     await wait(()=>saved().history.some(h=>h.sourceId===movingTask.id));
     verify(saved().items.find(item=>item.id===movingTask.id).due===nextDate(today,'yearly'));
     document.querySelector('[data-view=home]').click();
+    document.body.dataset.phase2Step='v4 monthly and virtual tasks';
+    document.querySelector('#add').click();document.querySelector('[data-type=task]').click();
+    form=document.querySelector('#entry-form');
+    const [monthEndYear,monthEndMonth]=today.split('-').map(Number);
+    const endOfMonth=dateKey(new Date(monthEndYear,monthEndMonth,0,12));
+    form.elements.title.value='架空の毎月末タスク';
+    form.elements.repeat.value='month-end';
+    form.elements.due.value=addDays(endOfMonth,-1);
+    form.requestSubmit();
+    verify(document.querySelector('#form-error').textContent.includes('月末日'));
+    form.elements.due.value=endOfMonth;form.requestSubmit();
+    await wait(()=>!document.querySelector('#editor').open);
+    const monthly=saved().items.find(item=>item.title==='架空の毎月末タスク');
+    verify(monthly?.repeat==='month-end'&&monthly.due===endOfMonth);
+    document.querySelector('[data-view=due]').click();
+    document.querySelector('[data-edit="'+monthly.id+'"]').click();
+    const virtual=document.querySelector('#editor [data-virtual-slot="1"]');
+    verify(virtual?.textContent.includes('繰り返し予定')&&!virtual.parentElement.querySelector('[data-complete]'));
+    virtual.click();
+    const virtualForm=document.querySelector('#virtual-task-form');
+    const originalDue=virtualForm.elements.due.value;
+    virtualForm.elements.title.value='架空の月末個別変更';
+    virtualForm.requestSubmit();
+    await wait(()=>!document.querySelector('#editor').open);
+    const detached=saved().items.find(item=>item.title==='架空の月末個別変更');
+    verify(detached?.repeat==='none'&&detached.due===originalDue&&detached.id!==monthly.id);
+    for(let count=0;count<2;count++){
+      document.querySelector('#add').click();document.querySelector('[data-type=task]').click();
+      const duplicateForm=document.querySelector('#entry-form');
+      duplicateForm.elements.title.value=detached.title;duplicateForm.elements.due.value=detached.due;
+      duplicateForm.requestSubmit();
+      await wait(()=>!document.querySelector('#editor').open);
+    }
+    const duplicateTasks=saved().items.filter(item=>item.title===detached.title&&item.id!==detached.id);
+    document.querySelector('[data-edit="'+detached.id+'"]').click();
+    document.querySelector('#entry-form').requestSubmit();
+    await wait(()=>document.querySelector('.duplicate-task-actions'));
+    const selections=[...document.querySelectorAll('.duplicate-task-actions button')].map(button=>button.textContent);
+    verify(selections.includes('両方残す')&&selections.includes('キャンセル'));
+    verify(duplicateTasks.length===2&&duplicateTasks.every(item=>selections.some(text=>text.includes(item.title)&&
+      text.includes(item.due)&&text.includes('通常タスク')&&text.includes(item.id))));
+    document.querySelector('#delete-confirm button[value=cancel]').click();
+    await wait(()=>!document.querySelector('#delete-confirm').open&&!document.querySelector('#add').disabled);
+    verify(duplicateTasks.every(item=>saved().items.some(savedItem=>savedItem.id===item.id)));
+    const undoChange=[...document.querySelectorAll('#editor button')].find(button=>button.textContent==='個別変更を取り消す');
+    verify(undoChange&&!undoChange.disabled);
+    undoChange.click();
+    await wait(()=>document.querySelector('#delete-confirm').open);
+    document.querySelector('#delete-confirm button[value=restore]').click();
+    await wait(()=>!document.querySelector('#editor').open);
+    verify(!saved().items.some(item=>item.id===detached.id));
+    verify(saved().taskSeries.find(series=>series.itemId===monthly.id).exceptions.length===0);
+    document.querySelector('[data-view=home]').click();
     document.querySelector('#backup-open').click();const backup=document.querySelector('#backup-panel');[...backup.querySelectorAll('button')].find(b=>b.textContent==='保存済みデータのJSONを準備').click();await wait(()=>backup.textContent.includes('準備済みJSON'));verify(backup.textContent.includes('基本機能先行版は通知を送受信しません'));[...backup.querySelectorAll('button')].find(b=>b.textContent==='閉じる').click();
-    const state=saved(),protectedItem=state.items[0];state.version=3;protectedItem.notification={enabled:true,notifyAt:'2026-12-24T03:00:00.000Z'};state.notificationLink={version:1,mode:'review',legacyRemovals:[],records:[{itemId:protectedItem.id,generationId:null,operationId:null,status:'unverified',desired:{enabled:true,notifyAt:protectedItem.notification.notifyAt,title:protectedItem.title},pending:null}]};
+    const state=saved(),protectedItem=state.items[0];protectedItem.notification={enabled:true,notifyAt:'2026-12-24T03:00:00.000Z'};state.notificationLink={version:1,mode:'review',legacyRemovals:[],records:[{itemId:protectedItem.id,generationId:null,operationId:null,status:'unverified',desired:{enabled:true,notifyAt:protectedItem.notification.notifyAt,title:protectedItem.title},pending:null}]};
     const link=JSON.stringify(state.notificationLink);localStorage.setItem(STORAGE_KEY,JSON.stringify(state));window.dispatchEvent(new StorageEvent('storage',{key:STORAGE_KEY}));await wait(()=>document.querySelector('[data-edit="'+protectedItem.id+'"]')?.textContent.includes('保護中'));
     document.querySelector('[data-edit="'+protectedItem.id+'"]').click();await wait(()=>document.querySelector('#protected-close'));verify(!document.querySelector('#entry-form,#delete'));verify(document.querySelector('#editor').textContent.includes('閲覧・バックアップのみ'));document.querySelector('#protected-close').click();
     for(const key of ['my-schedule.notification-removals.v1','my-schedule.pre-v2.v1','my-schedule.pre-v3.v1'])localStorage.setItem(key,'corrupt fixture');
@@ -598,13 +775,52 @@ try{
     verify(form.elements.scope.value==='all');
     form.elements.due.value='2100-12-30';
     form.elements.repeat.value='weekly';form.requestSubmit();
-    await wait(()=>!document.querySelector('#editor').open);
-    const revised=saved().items.find(i=>i.id===retained.id);
-    verify(revised.repeat==='weekly'&&revised.due==='2100-12-30');
-    verify(!boundaryRow().textContent.includes('対応範囲内に次回なし'));
-    verify(!document.querySelector('[data-complete=boundary-task]').disabled);
+    await wait(()=>document.querySelector('#delete-confirm').open);
+    document.querySelector('#delete-confirm button[value=save]').click();
+    await wait(()=>document.querySelector('#notice').textContent.includes('対象の発生回を確認できません'));
+    verify(JSON.stringify(saved().items.find(i=>i.id===retained.id))===JSON.stringify(retained));
+    verify(boundaryRow().textContent.includes('対応範囲内に次回なし'));
+    verify(document.querySelector('[data-complete=boundary-task]').disabled);
+    document.querySelector('#close').click();
     globalThis.Date=realDate;
     document.querySelector('[data-view=home]').click();
+    document.body.dataset.phase2Step='optional task deadline time';
+    document.querySelector('#add').click();document.querySelector('[data-type=task]').click();
+    let timedForm=editorForm();
+    const enableTime=()=>editorForm().querySelector('.task-time-controls label input');
+    const preciseTime=()=>editorForm().querySelector('.task-time-controls label:last-child input');
+    const timeHour=()=>timeSelect('期限の時（24時間）'),timeMinute=()=>timeSelect('期限の分');
+    verify(enableTime().disabled);
+    timedForm.elements.title.value='架空の任意時刻タスク';
+    setDate(timedForm.elements.due,addDays(today,1));
+    enableTime().click();
+    verify(timeMinute().options.length===6&&timeHour().options.length===24);
+    preciseTime().click();
+    verify(timeMinute().options.length===60);
+    timeHour().value='23';timeMinute().value='59';
+    setDate(timedForm.elements.due,addDays(today,2));
+    verify(timeHour().value==='23'&&timeMinute().value==='59');
+    timedForm.requestSubmit();await wait(()=>!document.querySelector('#editor').open);
+    const timedTask=saved().items.find(item=>item.title==='架空の任意時刻タスク');
+    verify(timedTask?.dueTime==='23:59');
+    withLocalTime(timedTask.due+'T20:30',()=>{
+      document.querySelector('[data-today]').click();
+      verify(!document.querySelector('.selected-date-tasks [data-edit="'+timedTask.id+'"] .overdue'));
+    });
+    withLocalTime(timedTask.due+'T23:59:10',()=>{
+      document.querySelector('[data-today]').click();
+      verify(document.querySelector('.selected-date-tasks [data-edit="'+timedTask.id+'"] .overdue')?.textContent.includes('23:59 · 期限超過'));
+    });
+    jumpTo(timedTask.due);
+    document.querySelector('.selected-date-tasks [data-edit="'+timedTask.id+'"]').click();
+    timedForm=editorForm();
+    verify(enableTime().checked&&preciseTime().checked&&timeMinute().value==='59');
+    setDate(timedForm.elements.due,'');
+    verify(enableTime().disabled&&!enableTime().checked);
+    timedForm.requestSubmit();await wait(()=>!document.querySelector('#editor').open);
+    const noDeadline=saved().items.find(item=>item.id===timedTask.id);
+    verify(noDeadline?.due===null&&!Object.hasOwn(noDeadline,'dueTime'));
+    document.querySelector('[data-today]').click();
     await checkBatchImport({verify,wait,today});
     sessionStorage.setItem('batch-load-result',document.body.dataset.batchLoad);
     const final=saved();final.items.push({id:'basic-late',type:'task',title:'架空のURL復帰試験',due:addDays(today,-7),pinned:false,repeat:'daily',excluded:[]});const raw=JSON.stringify(final);localStorage.setItem(STORAGE_KEY,raw);

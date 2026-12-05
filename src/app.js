@@ -5,24 +5,32 @@ import {V3_READY,v3URL} from './notification-v3.js';
 import {REMOVAL_READY,REMOVAL_KEY,removalEligible,removalURL} from './notification-removals.js';
 import {TEST_ORIGIN,createTestPayload,shortcutURL,eligibleEvent,savedEventURL} from './shortcut-test.js';
 import {createDom} from './dom.js';
-import {enhanceTimeFields,enhanceDateFields} from './time-controls.js';
-import {ScheduleStore,META_KEY} from './storage.js';
+import {enhanceTimeFields,enhanceDateFields,taskTimeFields} from './time-controls.js';
+import {ScheduleStore,V4_STATE_KEY} from './storage.js';
 import {createBackupUI} from './backup-ui.js';
 import {createBatchImportUI} from './batch-import-ui.js';
 import {UpgradeNotice,UPGRADE_KEY} from './upgrade-notice.js';
-import {notificationSettings,notificationFromLocal,stamp,MIN_DATE,MAX_DATE,MAX_EVENT_END,REPEATS,createCalendarSummaryRequests,validDate,deletionPlan,editEventOccurrence,clampDate,dueGroups,restore,removeItem,newId,STORAGE_KEY,dateKey,localDate,addDays,previousLocalDate,defaults,shiftEnd,validateItem,rollTasks,taskRecurrences,complete,agendaPage,eventOccurrence} from './model.js';
+import {holidayName,holidayYearNotice} from './holidays.js';
+import {notificationSettings,notificationFromLocal,stamp,MIN_DATE,MAX_DATE,MAX_EVENT_END,REPEATS,createCalendarSummaryRequests,validDate,deletionPlan,editEventOccurrence,clampDate,dueGroups,restore,removeItem,newId,STORAGE_KEY,dateKey,localDate,addDays,previousLocalDate,defaults,shiftEnd,validateItem,rollTasks,taskRecurrences,taskRuleMappingConflicts,complete,agendaPage,eventOccurrence} from './model.js';
+import {TASK_REPEATS,taskOccurrenceDate,taskOccurrenceHorizon,taskOperationContext,virtualTaskOccurrences} from './model.js';
+import {calendarMonthGrid,calendarSwipeDirection,compareTaskDeadlines,taskOverdue} from './model.js';
 const {h,replace}=createDom(document),$=selector=>document.querySelector(selector);
 const fmt=(date,options={month:'long',day:'numeric',weekday:'short'})=>localDate(date).toLocaleDateString('ja-JP',options);
 const storage={getItem:key=>localStorage.getItem(key),setItem:(key,value)=>localStorage.setItem(key,value)};
-const store=new ScheduleStore({storage,locks:navigator.locks}),upgrade=new UpgradeNotice({storage,locks:navigator.locks});
+const store=new ScheduleStore({storage,locks:navigator.locks,upgradeV4:true}),upgrade=new UpgradeNotice({storage,locks:navigator.locks});
 let upgradeChecked=false,upgradeBusy=false,lastMutationFailed=false;
-let selected=clampDate(dateKey()),mode='week',view='home',search='',showAllHistory=false,state={version:1,items:[],history:[]},storageBlocked=true,processing=false,reminderKind='none',reminderDismissed=false,reminderSequence=0,lastSaveWarning='';
+let selected=clampDate(dateKey()),viewMonth=selected.slice(0,7),mode='month',view='home',search='',showAllHistory=false,state={version:1,items:[],history:[]},storageBlocked=true,processing=false,reminderKind='none',reminderDismissed=false,reminderSequence=0,lastSaveWarning='';
 let agendaDay,agendaItems;
 const agendaCursors=[null];
-const TASK_PAGE_SIZE=50;
-let taskPageDay,taskPage=1;
+const HOME_TASK_LIMIT=5;
+let expandedTaskDay;
 const calendarRequests=createCalendarSummaryRequests(updateCalendar);
 let calendarBooting=true,calendarRefreshes=0,calendarReadFailed=false,calendarTimeZone;
+let calendarSwipeUntil=0;
+let refreshClock=taskOperationContext(),dayRefreshTimer,deadlineRefreshTimer;
+let taskViewClock=refreshClock,taskViewBase,editorReturnFocus;
+const expiredTaskContexts=new WeakSet();
+const sameTaskClock=(a,b)=>a.day===b.day&&a.zone===b.zone;
 let editorReadGeneration=0,editorReadFailed=false;
 const calendarAnnouncement=h('p',{id:'calendar-announcement',class:'visually-hidden',role:'status'});
 document.body.append(calendarAnnouncement);
@@ -35,7 +43,9 @@ const batchImport=createBatchImportUI({store,onChange:readConfirmed=>{
 const connectionUI=NOTIFICATIONS_ENABLED?createConnectionUI({store,onChange:updateApp,notify}):null;
 function updateApp(){
   if(store.status!=='ready')calendarRequests.cancel(true);
-  state=store.state||{version:1,items:[],history:[]};storageBlocked=store.status!=='ready'||!store.locks?.request;render();backupUI.changed();connectionUI?.changed();batchImport.changed();
+  state=store.state||{version:1,items:[],history:[]};
+  taskViewBase=store.token();
+  storageBlocked=store.status!=='ready'||!store.locks?.request;render();scheduleDeadlineRefresh();backupUI.changed();connectionUI?.changed();batchImport.changed();
   const sequence=++reminderSequence;
   store.reminder().then(result=>{if(sequence===reminderSequence){reminderKind=result.kind;render();}},()=>{});
 }
@@ -49,40 +59,186 @@ async function mutate(action,base=store.token()){
 const empty=text=>h('p',{class:'empty'},text);
 const hint=text=>h('p',{class:'hint'},text);
 const textButton=(text,attributes={})=>h('button',attributes,text);
+function chooseTaskAction(title,message,options,{duplicates=false,dangerValue}={}){
+  const dialog=$('#delete-confirm');
+  if(dialog.open||dialog.taskChoicePending)return Promise.resolve('cancel');
+  const choice={answer:'cancel'};
+  const form=h('form',{method:'dialog'},h('h2',{id:'delete-title'},title),typeof message==='string'?h('p',{},message):message,
+    h('div',{class:duplicates?'confirm-actions duplicate-task-actions':'confirm-actions'},textButton('キャンセル',{value:'cancel'}),
+      options.map(([value,label])=>textButton(label,{value,class:value===dangerValue?'danger':null}))));
+  replace(dialog,form);
+  form.onsubmit=event=>{
+    event.preventDefault();
+    if(dialog.taskChoicePending!==choice||!dialog.open)return;
+    const value=event.submitter?.value;
+    if(options.some(option=>option[0]===value))choice.answer=value;
+    try{dialog.close();}catch{choice.answer='cancel';}
+  };
+  return new Promise(resolve=>{
+    const finish=()=>{
+      if(dialog.taskChoicePending!==choice)return;
+      dialog.taskChoicePending=null;
+      dialog.removeEventListener('close',finish);
+      resolve(choice.answer);
+    };
+    dialog.taskChoicePending=choice;
+    dialog.addEventListener('close',finish);
+    try{dialog.showModal();}catch{finish();}
+  });
+}
+function cancelTaskChoice(){
+  const dialog=$('#delete-confirm');
+  if(dialog.taskChoicePending)dialog.taskChoicePending.answer='cancel';
+  if(dialog.open)dialog.close();
+}
+const taskSeriesFor=task=>state.taskSeries?.find(entry=>entry.itemId===task?.id);
+const taskSlotRef=task=>({seriesId:task.seriesId||task.id,slotNo:taskSeriesFor(task)?.currentSlot??0,due:task.due});
+function taskOrigin(taskId){
+  return state.taskSeries?.find(entry=>entry.exceptions.some(exception=>exception.taskId===taskId));
+}
+function duplicateTaskLabel(target){
+  const kind={task:'通常タスク',detached:'個別変更タスク',current:'系列の現行回',virtual:'系列の将来回'}[target.kind];
+  const identity=target.itemId?`タスクID ${target.itemId}`:`系列ID ${target.seriesId}・発生回 ${target.slotNo}`;
+  const origin=target.origin?` 元系列 ${target.origin.title||target.origin.seriesId}・元期限 ${target.origin.due}`:'';
+  return `削除する　${target.title} ／ ${target.due}${target.dueTime?' '+target.dueTime:''} ／ ${kind} ／ ${identity}${origin}`;
+}
+async function saveTaskOperation(command,base=store.token(),context=taskOperationContext()){
+  if(processing||storageBlocked||calendarRefreshes)return false;
+  if(expiredTaskContexts.has(context)){
+    notify('操作の確認が失効しました。最新の項目を開き直してください');
+    return false;
+  }
+  const clockMatches=sameTaskClock(context,taskOperationContext());
+  const save=operation=>sameTaskClock(context,taskOperationContext())
+    ?store.taskOccurrenceOperation(operation,base,context):{ok:false,reason:'date'};
+  processing=true;render();
+  try{
+    let result=clockMatches?await save(command):{ok:false,reason:'date'};
+    if(result.reason==='task-duplicate'){
+      const choice=await chooseTaskAction('同じ名称・期限のタスクがあります','残す項目を選んでください。削除する場合は選択した1件だけを削除します。',
+        [['keep','両方残す'],...result.duplicates.map((target,index)=>[String(index),duplicateTaskLabel(target)])],{duplicates:true});
+      if(choice==='cancel')return false;
+      const duplicateDecision=choice==='keep'?'keep':{remove:result.duplicates[Number(choice)]};
+      result=await save({...command,duplicateDecision});
+    }
+    if(result.reason==='date'){
+      expiredTaskContexts.add(context);
+      await refreshAndRoll();
+      notify('日付、タイムゾーンまたは現行回が変わりました。最新の発生回を確認してください');
+      return false;
+    }
+    lastSaveWarning=result.warning||'';lastMutationFailed=!result.ok;
+    if(!result.ok)notify(result.message);
+    else notify('保存と読み戻し確認が完了しました');
+    return result.ok;
+  }finally{processing=false;updateApp();}
+}
 function confirmDeletion(item,scope,occurrence){
-  const panel=$('#delete-confirm'),plan=deletionPlan(state,item.id,scope,occurrence);
+  const plan=deletionPlan(state,item.id,scope,occurrence);
   const target=plan.kind==='event-series'?`シリーズ全体（過去・今後のすべての回と関連する例外予定 ${plan.exceptionCount} 件）`
     :plan.kind==='task-series'?'繰り返しタスクのシリーズ全体（現在と今後の回）'
     :plan.kind==='event-exception'?`${fmt(item.start.slice(0,10))}のこの例外予定だけ（元の回：${fmt(plan.occurrence)}）`
     :plan.kind==='event-occurrence'?`${fmt(plan.occurrence)}開始の今回だけ（関連する例外予定 ${plan.exceptionCount} 件を含む）`
     :plan.kind==='task-occurrence'?`${fmt(plan.occurrence)}期限の今回だけ`:'この項目だけ';
   const onlyOne=['event-exception','event-occurrence','task-occurrence'].includes(plan.kind);
-  replace(panel,h('form',{method:'dialog'},h('h2',{id:'delete-title'},'削除の確認'),h('p',{},`「${item.title}」を削除しますか？`),h('p',{},h('strong',{},'削除範囲：'+target)),hint((onlyOne?'元シリーズのほかの回は残ります。':'この操作は取り消せません。')+'完了履歴は削除しません。'+(NOTIFICATIONS_ENABLED&&item.type==='event'?' Apple側のリマインダーは自動削除されません。連携済みの場合は専用一覧で確認してください。':'' )),h('div',{class:'confirm-actions'},textButton('キャンセル',{value:'cancel'}),textButton('削除する',{value:'delete',class:'danger'}))));
-  return new Promise(resolve=>{panel.returnValue='cancel';panel.addEventListener('close',()=>resolve(panel.returnValue==='delete'),{once:true});panel.showModal();});
+  const details=[h('p',{},`「${item.title}」を削除しますか？`),h('p',{},h('strong',{},'削除範囲：'+target)),
+    hint((onlyOne?'元シリーズのほかの回は残ります。':'この操作は取り消せません。')+'完了履歴は削除しません。'+
+      (NOTIFICATIONS_ENABLED&&item.type==='event'?' Apple側のリマインダーは自動削除されません。連携済みの場合は専用一覧で確認してください。':''))];
+  return chooseTaskAction('削除の確認',details,[['delete','削除する']],{dangerValue:'delete'}).then(choice=>choice==='delete');
 }
 function taskRow(task,recurrence){
-  const due=task.due?fmt(task.due,{month:'short',day:'numeric'})+(task.repeat!=='none'?' · '+REPEATS[task.repeat]:''):null;
+  const due=task.due?'期限：'+fmt(task.due,{month:'short',day:'numeric'})+(task.dueTime?' '+task.dueTime:'')+(task.repeat!=='none'?' · '+TASK_REPEATS[task.repeat]:''):null;
+  const overdue=taskOverdue(task);
   return h('div',{class:'task-row'},
     textButton('',{class:'checkbox','data-complete':task.id,'data-blocked-occurrence':recurrence?.blocked?'':null,'aria-label':task.title+'を完了'}),
     h('button',{class:'item-title','data-edit':task.id},h('span',{},task.title),
-      due&&h('small',{class:task.due<dateKey()?'overdue':''},due),
+      due&&h('small',{class:overdue?'overdue':''},due+(overdue?' · 期限超過':'')),
+      recurrence?.legacyConflict&&h('small',{},'同じ期限の旧完了履歴があるため操作を停止しています'),
+      recurrence?.ruleMappingSlots&&h('small',{},'周期変更後の例外の対応先を確認できないため操作を停止しています'),
       recurrence?.due===null&&h('small',{},'対応範囲内に次回なし')),
     !task.due&&textButton(task.pinned?'◆':'◇',{class:'pin '+(task.pinned?'active':''),'data-pin':task.id,'aria-label':task.pinned?'ピンを外す':'ピン留め'}));
 }
-const calendarDateLabel=new Intl.DateTimeFormat('ja-JP',{timeZone:'UTC',month:'long',day:'numeric',weekday:'short'});
-const calendarShortDate=new Intl.DateTimeFormat('ja-JP',{timeZone:'UTC',month:'numeric',day:'numeric'});
-const calendarUTC=date=>new Date(date+'T00:00:00Z');
-function calendarGrid(){
-  const start=calendarUTC(mode==='month'?selected.slice(0,7)+'-01':selected);
-  const offset=(start.getUTCDay()+6)%7;
-  const monthEnd=new Date(Date.UTC(start.getUTCFullYear(),start.getUTCMonth()+1,0)).getUTCDate();
-  const count=mode==='week'?7:Math.ceil((offset+monthEnd)/7)*7;
-  start.setUTCDate(start.getUTCDate()-offset);
-  return Array.from({length:count},(_,i)=>{
-    const date=new Date(start.getTime()+i*86400000).toISOString().slice(0,10);
-    return {date,enabled:validDate(date)};
-  });
+function virtualTaskRow(occurrence,task){
+  const button=textButton('',{type:'button',class:'item-title',disabled:processing||storageBlocked,'data-virtual-slot':occurrence.slotNo});
+  button.append(h('span',{},task.title),h('small',{},'繰り返し予定'+(task.dueTime?' · '+task.dueTime:'')));
+  button.onclick=()=>openEditorFrom(button,()=>openVirtualTask(occurrence,task));
+  return h('div',{class:'task-row'},button);
 }
+function openVirtualTask(occurrence,task){
+  const dialog=$('#editor'),base=taskViewBase,context={...taskViewClock};
+  const ref={seriesId:occurrence.seriesId,slotNo:occurrence.slotNo,due:occurrence.due};
+  dialog.entrySession={isNew:false};
+  const close=textButton('閉じる',{type:'button',id:'protected-close'});
+  close.onclick=()=>dialog.close();
+  if(occurrence.blocked){
+    replace(dialog,h('div',{class:'backup-body'},h('h2',{id:'editor-title'},task.title),h('p',{},occurrence.due),
+      hint('旧完了履歴または規則との対応を確認できないため閲覧のみできます。'),close));
+    if(!dialog.open)dialog.showModal();return;
+  }
+  const form=h('form',{id:'virtual-task-form',class:'backup-body'},h('h2',{id:'editor-title'},task.title),
+    h('p',{},'元の期限 '+occurrence.due+(task.dueTime?' '+task.dueTime:'')+'（繰り返し予定）'),h('label',{},'名称',h('input',{name:'title',value:task.title,required:true,maxlength:160})),
+    h('label',{},'個別変更後の期限',h('input',{name:'due',type:'date',value:occurrence.due,min:context.day,max:MAX_DATE,required:true})),
+    h('div',{class:'confirm-actions'},close,h('button',{type:'submit'},'今回だけ変更'),
+      textButton('今回だけ削除',{type:'button',id:'omit-virtual'}),textButton('系列全体を編集',{type:'button',id:'edit-virtual-series'})));
+  replace(dialog,form);
+  enhanceDateFields(form,{picker:true});
+  const time=taskTimeFields(form.elements.due,task.dueTime);
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    if(await saveTaskOperation({kind:'detach',...ref,title:form.elements.title.value,newDue:form.elements.due.value,dueTime:time.value()},base,context))dialog.close();
+  };
+  $('#omit-virtual').onclick=async()=>{
+    if(await chooseTaskAction('今回だけ削除',occurrence.due+'の発生回だけを削除します。',[['omit','削除する']])!=='omit')return;
+    if(await saveTaskOperation({kind:'omit',...ref},base,context))dialog.close();
+  };
+  $('#edit-virtual-series').onclick=()=>{dialog.close();openEditor(task,null,'all');};
+  if(!dialog.open)dialog.showModal();
+}
+async function reinstateTask(series,exception,base,context){
+  const due=taskOccurrenceDate(series,exception.slotNo);
+  if(!due)return false;
+  const current=state.items.find(item=>item.id===series.itemId);
+  const impact=!current||exception.slotNo<series.currentSlot?'復帰した回が現行の未完了タスクになります。':'現在の未完了期限は維持します。';
+  const target=exception.kind==='detached'&&!exception.detachedState?'独立タスクを取り下げます。':'';
+  const time=(current??series.exhaustedTask)?.dueTime;
+  if(await chooseTaskAction('発生回を系列に戻す','復帰後の期限 '+due+(time?' '+time:'（時刻なし）')+'。'+impact+target,[['restore','復帰する']])!=='restore')return false;
+  return saveTaskOperation({kind:'reinstate',seriesId:series.seriesId,slotNo:exception.slotNo,due},base,context);
+}
+function taskSeriesDetails(series,task,base,context){
+  if(!series&&task.repeat==='none')return null;
+  const seriesId=series?.seriesId||task.seriesId||task.id;
+  const upcoming=validDate(task.due)?[...virtualTaskOccurrences(state,task.due,taskOccurrenceHorizon(task.due),seriesId)]:[];
+  const exceptions=(series?.exceptions??[]).map(exception=>{
+    const due=taskOccurrenceDate(series,exception.slotNo);
+    const label=exception.kind==='deleted'?'個別削除':exception.detachedState==='completed'?'独立タスクは完了済み':
+      exception.detachedState==='deleted'?'独立タスクは削除済み':'個別変更';
+    const recoverable=due>=context.day&&exception.originalDue>=context.day&&
+      (exception.kind==='deleted'||exception.taskId!==null&&exception.detachedState!=='completed');
+    const button=textButton('この回を復帰',{type:'button',disabled:!recoverable,'data-reinstate-slot':exception.slotNo});
+    button.onclick=async()=>{if(await reinstateTask(series,exception,base,context))$('#editor').close();};
+    return h('div',{},h('p',{},due||exception.originalDue,'　'+label),button);
+  });
+  return h('div',{},upcoming.length>0&&h('details',{},h('summary',{},'次の3か月の発生回'),upcoming.map(occurrence=>virtualTaskRow(occurrence,task))),
+    exceptions.length>0&&h('details',{},h('summary',{},'個別変更・削除した回'),exceptions));
+}
+function exhaustedTaskList(){
+  const entries=state.taskSeries?.filter(series=>series.exhaustedTask&&series.exceptions.length)??[];
+  if(!entries.length)return null;
+  return h('section',{class:'tasks'},h('h2',{},'次回のない繰り返しタスク'),entries.map(series=>{
+    const button=textButton(series.exhaustedTask.title,{type:'button',class:'item-title',disabled:processing||storageBlocked});
+    button.onclick=()=>{
+      const dialog=$('#editor'),close=textButton('閉じる',{type:'button'});
+      dialog.entrySession={isNew:false};
+      close.onclick=()=>dialog.close();
+      replace(dialog,h('div',{class:'backup-body'},h('h2',{id:'editor-title'},series.exhaustedTask.title),
+        taskSeriesDetails(series,series.exhaustedTask,taskViewBase,{...taskViewClock}),close));
+      dialog.showModal();
+    };
+    return button;
+  }));
+}
+const calendarDateLabel=new Intl.DateTimeFormat('ja-JP',{timeZone:'UTC',month:'long',day:'numeric',weekday:'short'});
+const calendarUTC=date=>new Date(date+'T00:00:00Z');
 function currentCalendar(first,last){
   if(calendarBooting||calendarRefreshes){
     calendarRequests.cancel();return {status:'loading'};
@@ -91,97 +247,192 @@ function currentCalendar(first,last){
     calendarRequests.cancel(true);return {status:'unavailable'};
   }
   calendarTimeZone=new Intl.DateTimeFormat().resolvedOptions().timeZone;
-  return calendarRequests.request(store.state.items,first,last,store.revision,calendarTimeZone);
+  return calendarRequests.request(store.state.items,first,last,store.revision,calendarTimeZone,
+    {sunday:true,marksOnly:mode==='year',state:store.state});
 }
-function calendarWeek(days,bars,today,isReadOnly){
+function calendarWeek(days,bars,today,isReadOnly,previousLanes){
   const laneEnds=[-1,-1],occupied=days.map(()=>[false,false]);
+  function entryButton(entry,first,last,lane,continuation=false){
+    const warning=isReadOnly(entry),time=entry.kind==='timed'||entry.kind==='task'&&entry.dueTime?entry.start.slice(11)+' ':'';
+    const label=time+entry.title;
+    const node=textButton(label,{
+      type:'button',class:'calendar-bar calendar-entry-'+entry.kind+(warning?' calendar-warning':'')+(continuation?' continuation':'')+
+        (days[first].date.slice(0,7)!==viewMonth&&days[last].date.slice(0,7)!==viewMonth?' outside-bar':''),'aria-label':days[first].date+' '+label,
+      'data-calendar-start':first+1,'data-calendar-end':last+2,'data-calendar-lane':lane+1,
+      'data-calendar-bar':JSON.stringify([entry.id,entry.occurrenceDate,entry.virtual?.slotNo,days[first].date,days[last].date])
+    });
+    node.onclick=event=>openEditorFrom(node,()=>{
+      const box=node.getBoundingClientRect();
+      const index=event.detail&&box.width?Math.floor((event.clientX-box.left)/box.width*(last-first+1)):0;
+      selected=days[Math.max(first,Math.min(last,first+index))].date;
+      render();
+      const original=state.items.find(item=>item.id===entry.id);
+      if(!original)return;
+      if(entry.virtual)openVirtualTask(entry.virtual,original);
+      else if(entry.warning){
+        const dialog=$('#editor'),close=textButton('閉じる',{type:'button'});
+        close.onclick=()=>dialog.close();
+        replace(dialog,h('div',{class:'backup-body'},h('h2',{id:'editor-title'},entry.title),hint('日時を安全に確定できないため閲覧のみできます。'),eventRow(entry),close));
+        dialog.showModal();
+      }else openEditor(original,entry.occurrenceDate);
+    });
+    return node;
+  }
   const layer=bars.map(bar=>{
-    const lane=laneEnds.findIndex(end=>end<bar.firstColumn);
+    const key=JSON.stringify([bar.entry.id,bar.entry.occurrenceDate]);
+    const preferred=previousLanes.get(key);
+    const lane=preferred!==undefined&&laneEnds[preferred]<bar.firstColumn?preferred:laneEnds.findIndex(end=>end<bar.firstColumn);
+    previousLanes.set(key,lane);
     laneEnds[lane]=bar.lastColumn;
     for(let column=bar.firstColumn;column<=bar.lastColumn;column++)occupied[column][lane]=true;
-    const warning=isReadOnly(bar.entry);
-    return h('span',{class:'calendar-bar'+(warning?' calendar-warning':''),'data-calendar-start':bar.firstColumn+1,
-      'data-calendar-end':bar.lastColumn+2,'data-calendar-lane':lane+1},bar.entry.title);
+    return entryButton(bar.entry,bar.firstColumn,bar.lastColumn,lane,bar.continuation);
   });
+  let laneCount=0;
   const buttons=days.map((day,column)=>{
     const key=day.date,entries=day.top||[],singles=entries.filter(entry=>entry.kind!=='multi-day');
+    const holiday=day.enabled&&holidayName(key);
+    for(let lane=0;lane<2;lane++){
+      const single=occupied[column][lane]?null:singles.shift();
+      if(single)layer.push(entryButton(single,column,column,lane));
+      if(single||occupied[column][lane])laneCount=Math.max(laneCount,lane+1);
+    }
+    if(day.hiddenCount){
+      const more=textButton('＋'+day.hiddenCount+'件',{type:'button',class:'calendar-more','data-calendar-start':column+1,
+        'data-more-day':key,'aria-label':key+'の残り'+day.hiddenCount+'件'});
+      more.onclick=()=>{selected=key;render();};
+      layer.push(more);
+    }
     const readOnly=day.hasWarning||entries.some(isReadOnly);
     const label=[
-      calendarDateLabel.format(calendarUTC(key)), day.totalCount===undefined?null:day.totalCount+'件',
+      calendarDateLabel.format(calendarUTC(key)),holiday,day.totalCount===undefined?null:day.totalCount+'件',
       day.hasEvent?'予定あり':null,day.hasTask?'期限付きタスクあり':null,
-      ...entries.map(entry=>(entry.kind==='timed'?entry.start.slice(11)+' ':'' )+entry.title),
+      ...entries.map(entry=>(entry.kind==='timed'||entry.dueTime?entry.start.slice(11)+' ':'')+entry.title),
       day.hiddenCount?'ほか'+day.hiddenCount+'件':null,readOnly?'閲覧のみの予定あり':null
     ].filter(Boolean).join('、');
-    return h('button',{type:'button',class:`day calendar-day ${key===selected?'selected':''} ${key===today?'today':''} ${key.slice(0,7)!==selected.slice(0,7)?'outside':''}`,
+    return h('button',{type:'button',class:`day calendar-day weekday-${column} ${holiday?'holiday':''} ${key===selected?'selected':''} ${key===today?'today':''} ${key.slice(0,7)!==viewMonth?'outside':''}`,
       'data-day':key,disabled:!day.enabled,'aria-pressed':key===selected,'aria-label':label},
       h('span',{class:'calendar-day-head','aria-hidden':'true'},Number(key.slice(8)),
-        h('span',{class:'day-marks'},day.hasEvent&&h('i',{class:'event-mark'}),day.hasTask&&h('i',{class:'task-mark'}))),
-      occupied[column].map(filled=>{
-        const entry=filled?null:singles.shift();
-        return h('span',{class:entry?'calendar-entry calendar-entry-'+entry.kind+
-          (isReadOnly(entry)?' calendar-warning':''):'calendar-entry','aria-hidden':'true'},
-          entry?.kind==='timed'&&h('span',{class:'calendar-entry-time'},entry.start.slice(11)),
-          entry&&h('span',{class:'calendar-entry-title'},entry.title));
-      }),
-      h('span',{class:'calendar-more','aria-hidden':'true'},day.hiddenCount?'+'+day.hiddenCount+'件':''));
+        h('span',{class:'day-marks'},day.hasEvent&&h('i',{class:'event-mark'}),day.hasTask&&h('i',{class:'task-mark'}))));
   });
-  return h('div',{class:'calendar-week'},buttons,h('div',{class:'calendar-bars','aria-hidden':'true'},layer));
+  return h('div',{class:`calendar-week lanes-${laneCount} ${days.some(day=>day.hiddenCount)?'has-overflow':''}`},buttons,h('div',{class:'calendar-bars'},layer));
+}
+const WEEKDAYS=['日','月','火','水','木','金','土'];
+function yearCalendar(year,days,today){
+  const marks=new Map(days.map(day=>[day.date,day]));
+  return h('div',{class:'year-calendar'},Array.from({length:12},(_,index)=>{
+    const month=year+'-'+String(index+1).padStart(2,'0');
+    const grid=calendarMonthGrid(month),marked=grid.filter(({date,enabled})=>enabled&&date.startsWith(month)).map(({date})=>marks.get(date));
+    const eventDays=marked.filter(day=>day?.hasEvent).length,taskDays=marked.filter(day=>day?.hasTask).length;
+    return h('button',{type:'button',class:'year-month','data-view-month':month,'aria-label':`${year}年${index+1}月を表示、予定のある日 ${eventDays}日、期限付きタスクのある日 ${taskDays}日`},
+      h('strong',{},index+1+'月'),h('div',{class:'mini-grid','aria-hidden':'true'},
+        WEEKDAYS.map((label,index)=>h('span',{class:'weekday-'+index},label)),
+        grid.map(({date,enabled})=>{
+          if(!date.startsWith(month))return h('span',{});
+          const day=marks.get(date),weekday=calendarUTC(date).getUTCDay();
+          return h('span',{class:`mini-day weekday-${weekday} ${enabled&&holidayName(date)?'holiday':''} ${date===today?'today':''} ${date===selected?'selected':''} ${enabled?'':'unavailable'}`},Number(date.slice(8)),
+            h('span',{class:'day-marks'},day?.hasEvent&&h('i',{class:'event-mark'}),day?.hasTask&&h('i',{class:'task-mark'})));
+        })));
+  }));
 }
 function calendar(){
-  const grid=calendarGrid(),first=grid[0].date,last=grid.at(-1).date;
-  const {status,result}=currentCalendar(first,last),days=result?.days||grid,today=dateKey(),weeks=[];
+  const annual=mode==='year',year=viewMonth.slice(0,4),grid=annual?[]:calendarMonthGrid(viewMonth);
+  const first=annual?year+'-01-01':grid[0].date,last=annual?year+'-12-31':grid.at(-1).date;
+  const {status,result}=currentCalendar(first,last),today=dateKey(),weeks=[];
   const snapshot=store.state||state;
   const items=new Map((result?snapshot.items:[]).map(item=>[item.id,item]));
+  const days=result?.days||grid;
   const isReadOnly=entry=>!!entry.warning||isProtectedItem(snapshot,items.get(entry.id));
-  for(let i=0;i<days.length;i+=7){
+  const previousLanes=new Map();
+  for(let i=0;!annual&&i<days.length;i+=7){
     const week=days.slice(i,i+7);
-    weeks.push(calendarWeek(week,result?.bars.filter(bar=>bar.weekStart===week[0].date)||[],today,isReadOnly));
+    weeks.push(calendarWeek(week,result?.bars.filter(bar=>bar.weekStart===week[0].date)||[],today,isReadOnly,previousLanes));
   }
   const message={loading:'予定を集計中…',unavailable:'保存済みの予定を読み込めません。',error:'予定を集計できませんでした。'}[status]||'';
   const announcement=message||'予定の集計が完了しました。';
   if(calendarAnnouncement.textContent!==announcement)calendarAnnouncement.textContent=announcement;
   return h('section',{id:'schedule-calendar',class:'calendar','aria-label':'カレンダー',
     'data-calendar-status':status,'data-calendar-first':first,'data-calendar-last':last},
-    h('div',{class:'calendar-heading'},h('div',{},h('span',{class:'eyebrow'},'YOUR DAYS, YOUR PACE'),h('h2',{},Number(selected.slice(0,4)),h('small',{},'年'),' ',Number(selected.slice(5,7)),h('small',{},'月'))),h('div',{class:'segment'},textButton('週',{'data-mode':'week','aria-pressed':mode==='week'}),textButton('月',{'data-mode':'month','aria-pressed':mode==='month'}))),
-    h('div',{class:'calendar-nav'},textButton('‹',{'data-nav':'-1','aria-label':'前の'+(mode==='week'?'週':'月')}),h('span',{},mode==='week'?calendarShortDate.format(calendarUTC(first))+' — '+calendarShortDate.format(calendarUTC(last)):'日付を選んで予定を確認'),textButton('›',{'data-nav':'1','aria-label':'次の'+(mode==='week'?'週':'月')})),
+    h('div',{class:'calendar-heading'},h('h2',{},year,h('small',{},'年'),!annual&&Number(viewMonth.slice(5,7)),!annual&&h('small',{},'月')),
+      h('div',{class:'segment'},textButton('月',{'data-mode':'month','aria-pressed':!annual}),textButton('年',{'data-mode':'year','aria-pressed':annual}))),
+    h('div',{class:'calendar-nav'},textButton('‹',{'data-nav':'-1','aria-label':'前の'+(annual?'年':'月')}),textButton('›',{'data-nav':'1','aria-label':'次の'+(annual?'年':'月')})),
     h('p',{class:'calendar-status','aria-hidden':'true'},message),
-    h('div',{class:'weekdays'},['月','火','水','木','金','土','日'].map(day=>h('span',{},day))),
-    h('div',{class:'days calendar-days','aria-busy':status==='loading'},weeks),
+    !annual&&h('div',{class:'weekdays'},WEEKDAYS.map((day,index)=>h('span',{class:'weekday-'+index},day))),
+    annual?yearCalendar(year,days,today):h('div',{class:'days calendar-days','aria-busy':status==='loading'},weeks),
     result?.days.find(day=>day.date===selected)?.hasWarning&&h('p',{class:'calendar-warning-note'},'選択日に閲覧のみの予定があります。'),
-    h('div',{class:'calendar-legend'},h('span',{},h('i',{class:'event-mark','aria-hidden':'true'}),'予定'),h('span',{},h('i',{class:'task-mark','aria-hidden':'true'}),'期限付きタスク')));
+    h('div',{class:'calendar-legend'},h('span',{},h('i',{class:'event-mark','aria-hidden':'true'}),'予定'),h('span',{},h('i',{class:'task-mark','aria-hidden':'true'}),'期限付きタスク')),
+    (annual||year!==selected.slice(0,4))&&holidayYearNotice(viewMonth)&&hint(holidayYearNotice(viewMonth)));
 }
-function calendarFocus(root){
-  const control=document.activeElement;
+function calendarFocus(root,control=document.activeElement){
   if(!root?.contains(control))return null;
-  const attribute=['data-day','data-mode','data-nav'].find(name=>control.hasAttribute(name));
+  const attribute=['data-day','data-mode','data-nav','data-view-month','data-calendar-bar','data-more-day'].find(name=>control.hasAttribute(name));
   return attribute?{attribute,value:control.getAttribute(attribute)}:null;
 }
 function focusCalendarControl(focus,root=$('#schedule-calendar')){
-  if(!focus||!root)return;
-  const {attribute,value}=focus;
-  const match=[...root.querySelectorAll('button['+attribute+']:not(:disabled)')].find(button=>button.getAttribute(attribute)===value);
-  (match||root.querySelector('[data-day][aria-pressed="true"]:not(:disabled)')||
-    root.querySelector('[data-mode][aria-pressed="true"]:not(:disabled)'))?.focus({preventScroll:true});
+  if(!root)return;
+  const match=focus&&[...root.querySelectorAll('button['+focus.attribute+']:not(:disabled)')]
+    .find(button=>button.getAttribute(focus.attribute)===focus.value);
+  const fallback=root.querySelector('[data-day][aria-pressed="true"]:not(:disabled),[data-view-month="'+selected.slice(0,7)+'"]')||
+    root.querySelector('[data-mode][aria-pressed="true"]:not(:disabled)');
+  (match||fallback)?.focus({preventScroll:true});
+}
+function openEditorFrom(control,open){
+  const calendarControl=calendarFocus($('#schedule-calendar'),control);
+  const section=control.closest('.agenda')?'.agenda':control.closest('.selected-date-tasks')?'.selected-date-tasks':'main';
+  open();
+  if($('#editor').open&&(!control.closest('#editor')||!editorReturnFocus))
+    editorReturnFocus={control,calendarControl,section};
 }
 function updateCalendar(){
   const previous=$('#schedule-calendar');
   if(!previous||view!=='home')return;
   const focused=calendarFocus(previous);
   const next=calendar();
-  previous.replaceWith(next);bindCalendar(next);focusCalendarControl(focused,next);
+  previous.replaceWith(next);bindCalendar(next);
+  if(focused)focusCalendarControl(focused,next);
 }
 function bindCalendar(root){
-  root.querySelectorAll('[data-day],[data-mode],[data-nav]').forEach(button=>button.onclick=()=>{
-    if(button.disabled)return;
-    if(button.dataset.day)selected=button.dataset.day;
-    else if(button.dataset.mode)mode=button.dataset.mode;
-    else if(mode==='week')selected=clampDate(addDays(selected,7*Number(button.dataset.nav)));
-    else{
-      const date=calendarUTC(selected);
-      date.setUTCDate(1);date.setUTCMonth(date.getUTCMonth()+Number(button.dataset.nav));
-      selected=clampDate(date.toISOString().slice(0,10));
+  function move(delta){
+    const anchor=mode==='year'&&[...root.querySelectorAll('[data-view-month]')].find(month=>month.getBoundingClientRect().bottom>0);
+    const top=anchor&&anchor.getBoundingClientRect().top;
+    const date=calendarUTC(viewMonth+'-01');
+    date.setUTCMonth(date.getUTCMonth()+delta*(mode==='year'?12:1));
+    viewMonth=clampDate(date.toISOString().slice(0,10)).slice(0,7);
+    updateCalendar();
+    if(anchor){
+      const target=$('[data-view-month="'+viewMonth.slice(0,4)+anchor.dataset.viewMonth.slice(4)+'"]');
+      if(target)window.scrollBy(0,target.getBoundingClientRect().top-top);
     }
-    render();
+  }
+  let touch;
+  root.addEventListener('touchstart',event=>{
+    calendarSwipeUntil=0;
+    if(event.touches.length!==1){touch=null;return;}
+    touch=event.touches[0];
+  },{passive:true});
+  root.addEventListener('touchcancel',()=>{touch=null;},{passive:true});
+  root.addEventListener('touchend',event=>{
+    if(!touch||event.changedTouches.length!==1)return;
+    const end=event.changedTouches[0],direction=calendarSwipeDirection(end.clientX-touch.clientX,end.clientY-touch.clientY);
+    touch=null;
+    if(direction){calendarSwipeUntil=performance.now()+350;move(direction);}
+  },{passive:true});
+  root.addEventListener('click',event=>{
+    if((event.pointerType==='touch'||event.sourceCapabilities?.firesTouchEvents)&&performance.now()<calendarSwipeUntil){
+      event.preventDefault();event.stopImmediatePropagation();
+    }
+  },true);
+  root.querySelectorAll('[data-day],[data-mode],[data-nav],[data-view-month]').forEach(button=>button.onclick=()=>{
+    if(button.disabled)return;
+    if(button.dataset.nav){move(Number(button.dataset.nav));return;}
+    if(button.dataset.day){selected=button.dataset.day;viewMonth=selected.slice(0,7);render();return;}
+    const previous=mode;
+    if(button.dataset.viewMonth){viewMonth=button.dataset.viewMonth;mode='month';}
+    else mode=button.dataset.mode;
+    if(previous!==mode){
+      updateCalendar();
+      const target=mode==='year'?$('[data-view-month="'+viewMonth+'"]'):$('#schedule-calendar');
+      target?.scrollIntoView({block:'nearest'});
+    }
   });
 }
 function eventRow(event){
@@ -222,36 +473,42 @@ function home(due,someday,row){
     pageButton('前へ','previous',pageNumber===1,()=>agendaCursors.pop()),
     h('span',{id:'agenda-page-position',role:'status'},pageNumber+'ページ'+(next?'':'（最終）')),
     pageButton('次へ','next',!next,()=>agendaCursors.push(next)));
-  const selectedTasks=due.filter(task=>task.due===selected).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
-  const otherTasks=due.filter(task=>task.due!==selected);
-  if(taskPageDay!==selected){taskPageDay=selected;taskPage=1;}
-  const lastTaskPage=Math.max(1,Math.ceil(selectedTasks.length/TASK_PAGE_SIZE));
-  taskPage=Math.min(taskPage,lastTaskPage);
-  const visibleTasks=selectedTasks.slice((taskPage-1)*TASK_PAGE_SIZE,taskPage*TASK_PAGE_SIZE);
-  const taskPageButton=(label,direction,delta,disabled)=>{
-    const button=textButton(label,{type:'button',class:'agenda-page-button',disabled,
-      'data-task-page':direction,'aria-describedby':'task-page-position'});
-    button.onclick=()=>{
-      taskPage+=delta;render();
-      ($('[data-task-page="'+direction+'"]:not(:disabled)')||$('[data-task-page]:not(:disabled)'))?.focus();
-    };
-    return button;
-  };
-  const taskPagination=lastTaskPage>1&&h('div',{class:'agenda-pages',role:'group','aria-label':'選択日のタスク一覧のページ'},
-    taskPageButton('前へ','previous',-1,taskPage===1),
-    h('span',{id:'task-page-position',role:'status'},taskPage+' / '+lastTaskPage+'ページ'),
-    taskPageButton('次へ','next',1,taskPage===lastTaskPage));
-  return [calendar(),h('section',{class:'agenda'},h('div',{class:'section-title'},h('h2',{},selected===dateKey()?'今日':fmt(selected,{month:'short',day:'numeric'}),h('span',{},'の予定')),h('span',{class:'count'},(pagination?'このページ ':'')+rows.length+'件')),rows.length?rows.map(eventRow):h('div',{class:'empty'},'予定のない、余白のある一日。',h('br'),h('small',{},'＋追加から予定を入れられます')),pagination),
-    selectedTasks.length&&h('section',{class:'tasks selected-date-tasks'},h('h2',{},'選択日が期限のタスク',h('span',{class:'count'},selectedTasks.length+'件')),visibleTasks.map(row),taskPagination),
-    h('section',{class:'tasks'},h('div',{class:'section-title due-title'},h('h2',{},'期限のあるタスク',h('span',{class:'count'},due.length+'件')),textButton('すべて見る ›',{class:'due-button','data-view':'due'})),otherTasks.length?otherTasks.slice(0,5).map(row):empty(selectedTasks.length?'選択日以外に期限付きタスクはありません':'期限のあるタスクはありません')),
+  const virtual=validDate(selected)?[...virtualTaskOccurrences(state,selected,selected)]:[];
+  const tasksById=new Map(due.map(task=>[task.id,task]));
+  const registration=new Map(state.items.map(({id},index)=>[id,index]));
+  const selectedTasks=[...due.filter(task=>task.due===selected),...virtual.map(task=>({...task,dueTime:tasksById.get(task.itemId)?.dueTime}))];
+  selectedTasks.sort((a,b)=>compareTaskDeadlines(a,b)||registration.get(a.id??a.itemId)-registration.get(b.id??b.itemId));
+  if(agendaDay!==expandedTaskDay)expandedTaskDay=undefined;
+  const expanded=expandedTaskDay===selected;
+  const visibleTasks=expanded?selectedTasks:selectedTasks.slice(0,HOME_TASK_LIMIT);
+  const remaining=selectedTasks.length-HOME_TASK_LIMIT;
+  const toggle=remaining>0&&textButton(expanded?'折りたたむ':'残り'+remaining+'件を表示',{
+    type:'button',class:'due-button','data-task-expand':'','aria-expanded':expanded,'aria-controls':'selected-task-rows'});
+  if(toggle)toggle.onclick=()=>{expandedTaskDay=expanded?undefined:selected;render();$('[data-task-expand]')?.focus();};
+  const selectedLabel=fmt(selected,{year:'numeric',month:'short',day:'numeric'});
+  const now=new Date(),overdueCount=due.filter(task=>taskOverdue(task,now)).length;
+  const holiday=holidayName(selected),holidayNotice=holidayYearNotice(selected);
+  return [calendar(),h('section',{class:'agenda home-list'},h('div',{class:'section-title'},h('h2',{},selectedLabel+'の予定'),h('span',{class:'count'},(pagination?'このページ ':'')+rows.length+'件')),
+    holiday?h('p',{class:'holiday'},holiday):holidayNotice&&hint(holidayNotice),rows.length?rows.map(eventRow):empty('予定はありません'),pagination),
+    h('section',{class:'tasks selected-date-tasks home-list'},h('h2',{},selectedLabel+'が期限のタスク',h('span',{class:'count'},selectedTasks.length+'件')),
+      h('div',{id:'selected-task-rows'},visibleTasks.length?visibleTasks.map(task=>task.id?row(task):virtualTaskRow(task,tasksById.get(task.itemId))):empty('この日が期限のタスクはありません')),toggle),
+    h('section',{class:'tasks home-list'},h('div',{class:'section-title due-title'},h('h2',{},'期限のあるタスク',h('span',{class:'count'},due.length+'件')),textButton('すべて見る ›',{class:'due-button','data-view':'due'})),overdueCount>0&&h('p',{class:'hint'},'期限超過 '+overdueCount+'件'),due.length?due.slice(0,HOME_TASK_LIMIT).map(row):empty('期限のあるタスクはありません')),
+    exhaustedTaskList(),
     h('button',{class:'someday-card','data-view':'someday'},h('span',{class:'someday-symbol'},'☷'),h('span',{},h('strong',{},'いつかやる'),h('small',{},'思いついたことを、ひとまずここに。')),h('span',{class:'count'},someday.length),h('span',{},'›')),textButton('✓ 完了したタスクを見る',{class:'history-link action-card','data-view':'history'})];
 }
 const intro=(eyebrow,title,description)=>h('div',{class:'page-intro'},h('span',{class:'eyebrow'},eyebrow),h('h2',{},title),h('p',{},description));
 function historyView(){
   const cutoff=new Date();cutoff.setDate(cutoff.getDate()-90);
   const records=state.history.filter(record=>showAllHistory||new Date(record.completedAt)>=cutoff).sort((a,b)=>b.completedAt.localeCompare(a.completedAt));
-  const rows=records.map(record=>h('div',{class:'history-row'},h('span',{},record.restoredAt?'↶':'✓'),h('div',{},record.title,h('small',{},new Date(record.completedAt).toLocaleString('ja-JP',{hour12:false})+' 完了'+(record.restoredAt?' · 完了取り消し済み':'')),!record.task&&h('small',{},'旧形式のため元タスクを特定できず復元できません')),record.task&&!record.restoredAt&&textButton('未完了に戻す',{class:'restore','data-restore':record.id})));
-  return [intro('LOOK HOW FAR YOU’VE COME','完了したタスク','完了履歴は削除期限を設けず端末内に保存します。'),hint('繰り返しの復元は、現在の未完了1件に統合し最新期限を維持します。'),h('label',{class:'history-toggle'},h('input',{type:'checkbox',id:'all-history',checked:showAllHistory}),' 90日より前の履歴も表示'),h('section',{class:'tasks'},rows.length?rows:empty((showAllHistory?'':'直近90日に')+'完了したタスクはありません'))];
+  const recurrences=taskRecurrences(state);
+  const conflicts=new Set(state.items.filter(item=>recurrences.get(item.id)?.legacyConflict).map(item=>item.seriesId||item.id));
+  const mappingConflicts=taskRuleMappingConflicts(state);
+  const rows=records.map(record=>h('div',{class:'history-row'},h('span',{},record.restoredAt?'↶':'✓'),h('div',{},record.title,h('small',{},new Date(record.completedAt).toLocaleString('ja-JP',{hour12:false})+' 完了'+(record.restoredAt?' · 完了取り消し済み':'')),
+    record.due&&h('small',{},'元の期限：'+record.due+(record.task?.dueTime?' '+record.task.dueTime:'')),!record.task&&h('small',{},'旧形式のため元タスクを特定できず復元できません'),
+    conflicts.has(record.seriesId)&&h('small',{},'現行回と旧完了履歴に矛盾があるため復元を停止しています'),
+    mappingConflicts.has(record.seriesId)&&h('small',{},'周期変更後の例外の対応先を確認できないため復元を停止しています')),
+    record.task&&!record.restoredAt&&textButton('未完了に戻す',{class:'restore','data-restore':record.id,'data-blocked-occurrence':conflicts.has(record.seriesId)||mappingConflicts.has(record.seriesId)?'':null})));
+  return [intro('LOOK HOW FAR YOU’VE COME','完了したタスク','完了履歴は削除期限を設けず端末内に保存します。'),hint(state.version===4?'完了を取り消すと、元の期限を持つ単発タスクとして戻ります。':'繰り返しの復元は、現在の未完了1件に統合し最新期限を維持します。'),h('label',{class:'history-toggle'},h('input',{type:'checkbox',id:'all-history',checked:showAllHistory}),' 90日より前の履歴も表示'),h('section',{class:'tasks'},rows.length?rows:empty((showAllHistory?'':'直近90日に')+'完了したタスクはありません'))];
 }
 function removalPanel(){
   if(!NOTIFICATIONS_ENABLED||window.location.origin!==TEST_ORIGIN)return null;
@@ -273,7 +530,7 @@ function render(){
   }
   const recurrences=taskRecurrences(state);
   const row=task=>taskRow(task,recurrences.get(task.id));
-  const due=state.items.filter(item=>item.type==='task'&&item.due).sort((a,b)=>a.due.localeCompare(b.due));
+  const due=state.items.filter(item=>item.type==='task'&&item.due).sort(compareTaskDeadlines);
   const someday=state.items.filter(item=>item.type==='task'&&!item.due).sort((a,b)=>Number(b.pinned)-Number(a.pinned));
   let content;
   if(view==='home')content=home(due,someday,row);
@@ -282,9 +539,9 @@ function render(){
     const filtered=someday.filter(task=>task.title.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
     content=[intro('ROOM FOR POSSIBILITIES','いつかやる','まだ日付のない、あなたのアイデア。'),h('label',{class:'search'},h('span',{},'⌕'),h('input',{id:'search',type:'search',placeholder:'タスクを検索',value:search,'aria-label':'いつかやるを検索'})),h('div',{class:'tasks'},filtered.length?filtered.map(row):empty('タスクが見つかりません')),hint('◇ でピン留め。タップして期限を設定できます。')];
   }else content=historyView();
-  const heading=view!=='home'?textButton('← ホームに戻る',{class:'back','data-view':'home'}):h('div',{class:'welcome'},h('span',{},'こんにちは。',h('br'),h('strong',{},'今日は、どんな一日に？')),textButton('今日へ ↗',{class:'today-button','data-today':''}));
+  const heading=view!=='home'&&textButton('← ホームに戻る',{class:'back','data-view':'home'});
   const reminderText={first:'データを変更しました。JSONバックアップを保存しておくと安心です。',due:'前回の保存確認から336時間以上経過し、データが変わっています。',clock:'時計が変わったため、バックアップからの経過時間を確認できません。'}[reminderKind];
-  replace($('#app'),h('div',{class:'app-shell'},h('header',{},h('div',{class:'brand'},h('span',{class:'brand-mark','aria-hidden':'true'}),h('div',{},h('h1',{},'マイスケジュール'),h('p',{},'毎日に、ちょうどいい余白を。'))),h('span',{class:'prototype'},'PROTOTYPE')),h('main',{},heading,
+  replace($('#app'),h('div',{class:'app-shell'},h('header',{class:'app-header'},h('div',{class:'brand'},h('span',{class:'brand-mark','aria-hidden':'true'}),h('h1',{},'マイスケジュール')),view==='home'&&textButton('今日へ',{class:'today-button','data-today':''})),h('main',{},heading,
     NOTIFICATIONS_ENABLED&&window.location.origin===TEST_ORIGIN&&h('section',{'aria-label':'ショートカット連携の検証'},h('button',{id:'shortcut-test',type:'button',class:'text-button action-card',disabled:state.version===3},'ショートカット連携テスト'),h('p',{class:'hint'},state.version===3?'旧形式の検証送信はv3では停止しています。':'架空の予定をJSONで渡します。通知日時は操作時から約10分後です。通知連携の成功は未確認です。')),
     upgrade.required&&h('section',{id:'upgrade-notice',class:'upgrade-notice',role:'region','aria-label':'更新後の確認'},h('h2',{},'更新後に一度、旧版の終了を確認してください'),h('p',{},'更新前から開いている他のタブ・ホーム画面版をすべて閉じ、新版を開き直してください。旧版は同じWeb Lockに参加しません。'),h('p',{},'この確認は自己申告です。旧版との競合を完全に検出・防止できるものではありません。'),h('label',{class:'backup-check'},h('input',{type:'checkbox',id:'upgrade-checked',checked:upgradeChecked,disabled:upgradeBusy}),' 旧版を終了し、新版を開き直したことを確認しました'),h('button',{id:'upgrade-confirm',disabled:upgradeBusy||!upgradeChecked},'確認を記録して案内を閉じる')),
     lastSaveWarning&&h('p',{class:'error',role:'status'},lastSaveWarning),
@@ -295,7 +552,13 @@ function render(){
   const itemsById=new Map(state.items.map(item=>[item.id,item]));
   const entry=$('#editor')?.entrySession;
   const waitingForRead=entry?.usedImport&&(calendarRefreshes>0||editorReadFailed);
-  document.querySelectorAll('#add,[data-complete],[data-restore],[data-pin],[data-edit],#entry-form .save,#delete,#batch-open').forEach(node=>{node.disabled=processing||storageBlocked||(waitingForRead&&node.closest('#entry-form'))||node.dataset?.blockedOccurrence!==undefined||!!((node.dataset?.complete||node.dataset?.pin)&&isProtectedItem(state,itemsById.get(node.dataset.complete||node.dataset.pin)));});
+  const canReadLegacy=storageBlocked&&store.status==='migration-required';
+  document.querySelectorAll('#add,[data-complete],[data-restore],[data-pin],[data-edit],#entry-form .save,#delete,#batch-open').forEach(node=>{
+    const readOnlyDetail=canReadLegacy&&node.dataset?.edit!==undefined;
+    const itemId=node.dataset?.complete||node.dataset?.pin;
+    node.disabled=processing||(storageBlocked&&!readOnlyDetail)||(waitingForRead&&node.closest('#entry-form'))||
+      node.dataset?.blockedOccurrence!==undefined||!!(itemId&&isProtectedItem(state,itemsById.get(itemId)));
+  });
   if(focusedCalendar)focusCalendarControl(focusedCalendar);
 }
 function bind(){
@@ -317,21 +580,42 @@ function bind(){
   document.querySelectorAll('[data-view]').forEach(button=>button.onclick=()=>{view=button.dataset.view;search='';render();window.scrollTo(0,0);});
   const calendarRoot=$('#schedule-calendar');
   if(calendarRoot)bindCalendar(calendarRoot);
-  if($('[data-today]'))$('[data-today]').onclick=()=>{selected=clampDate(dateKey());render();};
-  document.querySelectorAll('[data-complete]').forEach(button=>button.onclick=async()=>{if(await mutate(draft=>complete(draft,button.dataset.complete))){render();notify('タスクを完了しました');}});
-  document.querySelectorAll('[data-restore]').forEach(button=>button.onclick=async()=>{if(await mutate(draft=>restore(draft,button.dataset.restore))){render();notify('未完了に戻しました。繰り返しは現在の1件に統合します');}});
+  if($('[data-today]'))$('[data-today]').onclick=()=>{
+    const keyboardFocus=document.activeElement===$('[data-today]');
+    selected=clampDate(dateKey());viewMonth=selected.slice(0,7);render();
+    const todayMonth=mode==='year'&&$('[data-view-month="'+viewMonth+'"]');
+    if(todayMonth)todayMonth.scrollIntoView({block:'nearest'});
+    if(keyboardFocus)(todayMonth||$('[data-today]'))?.focus({preventScroll:true});
+  };
+  const completeBase=state.version===4?taskViewBase:null,completeClock=completeBase&&taskViewClock;
+  document.querySelectorAll('[data-complete]').forEach(button=>button.onclick=async()=>{
+    if(!button.isConnected||button.disabled)return;
+    const item=state.items.find(task=>task.id===button.dataset.complete);
+    if(!item)return;
+    const ok=state.version===4?await saveTaskOperation({kind:'complete',itemId:item.id,due:item.due,
+      ...(item.repeat==='none'?{}:taskSlotRef(item))},completeBase,completeClock):await mutate(draft=>complete(draft,item.id));
+    if(ok)notify('タスクを完了しました');
+  });
+  document.querySelectorAll('[data-restore]').forEach(button=>button.onclick=async()=>{
+    const historyId=button.dataset.restore;
+    const ok=state.version===4?await saveTaskOperation({kind:'undo-completion',historyId}):await mutate(draft=>restore(draft,historyId));
+    if(ok)notify('未完了に戻しました');
+  });
   document.querySelectorAll('[data-pin]').forEach(button=>button.onclick=async()=>{if(await mutate(draft=>{const task=draft.items.find(item=>item.id===button.dataset.pin);task.pinned=!task.pinned;}))render();});
   document.querySelectorAll('[data-edit]').forEach(button=>button.onclick=()=>{
     const item=state.items.find(item=>item.id===button.dataset.edit);
-    if(item)openEditor(item,button.dataset.occurrence);
+    if(item)openEditorFrom(button,()=>openEditor(item,button.dataset.occurrence));
     else notify('対象の項目が見つかりません。画面を開き直してください');
   });
-  $('#add').onclick=()=>openEditor();
+  $('#add').onclick=()=>openEditorFrom($('#add'),()=>openEditor());
   if($('#search'))$('#search').oninput=event=>{const position=event.target.selectionStart;search=event.target.value;render();$('#search').focus();try{$('#search').setSelectionRange(position,position);}catch{}};
   if($('#all-history'))$('#all-history').onchange=event=>{showAllHistory=event.target.checked;render();};
 }
-function openEditor(original=null,occurrence=null){
-  let entryBase=store.token();
+function openEditor(original=null,occurrence=null,preferredScope=null){
+  if(storageBlocked&&(!original||store.status!=='migration-required'))return;
+  let entryBase=state.version===4?taskViewBase:store.token();
+  const taskContext=state.version===4?{...taskViewClock}:taskOperationContext();
+  const detachedOrigin=state.version===4&&original?.type==='task'?taskOrigin(original.id):null;
   const dialog=$('#editor');
   const session={isNew:!original,usedImport:false,rebase(){entryBase=store.token();}};
   dialog.entrySession=session;
@@ -344,12 +628,21 @@ function openEditor(original=null,occurrence=null){
     const item=items.find(item=>item.id===original.id);
     if(!item||item.type!==original.type||(hasOccurrence&&!eventOccurrence(item,occurrence)))throw Error(missingTarget);
   };
-  if(isProtectedItem(state,original)){
-    replace(dialog,h('div',{class:'backup-body'},h('h2',{},original.title),h('p',{},original.type==='event'?original.start+' 〜 '+original.end:original.due||'期限なし'),h('p',{role:'status'},PROTECTED_ITEM_MESSAGE),h('p',{},'バックアップ・復元から通知情報を含めて書き出せます。Apple側の状態との一致は確認していません。'),h('button',{type:'button',id:'protected-close',class:'action-card'},'閉じる')));
+  const recurrence=original?.type==='task'?taskRecurrences(state).get(original.id):null;
+  const protectedItem=isProtectedItem(state,original);
+  if(store.status==='migration-required'||protectedItem||recurrence?.legacyConflict||recurrence?.ruleMappingSlots){
+    const dates=current||original;
+    const when=original.type==='task'?original.due||'期限なし':original.allDay?'終日 '+dates.start.slice(0,10)+' 〜 '+previousLocalDate(dates.end.slice(0,10)):dates.start+' 〜 '+dates.end;
+    replace(dialog,h('div',{class:'backup-body'},h('h2',{},original.title),h('p',{},when),h('p',{},REPEATS[original.repeat]),
+      store.status==='migration-required'&&h('p',{role:'status'},'保存形式の移行が完了していないため、閲覧のみできます。'),
+      recurrence?.legacyConflict&&h('p',{role:'status'},'同じ系列・期限の旧完了履歴があります。発生回を特定できないため、タスクと履歴を保持して操作を停止しています。'),
+      recurrence?.ruleMappingSlots&&h('p',{role:'status'},`系列「${original.seriesId||original.id}」の発生回 ${recurrence.ruleMappingSlots.join('、')} は、周期変更後の例外の対応先を確認できないため操作を停止しています。`),
+      protectedItem&&h('p',{role:'status'},PROTECTED_ITEM_MESSAGE),
+      h('button',{type:'button',id:'protected-close',class:'action-card'},'閉じる')));
     $('#protected-close').onclick=()=>dialog.close();dialog.showModal();return;
   }
   let type=original?.type||'event';
-  const noNext=original?.type==='task'&&original.repeat!=='none'&&taskRecurrences(state).get(original.id)?.due===null;
+  const noNext=original?.type==='task'&&original.repeat!=='none'&&recurrence?.due===null;
   const data=original?structuredClone(original):{id:newId(),title:'',...defaults(selected),allDay:false,due:null,pinned:false,repeat:'none',excluded:[]};
   if(current){data.start=current.start;data.end=current.end;}
   function draw(){
@@ -357,9 +650,12 @@ function openEditor(original=null,occurrence=null){
     const select=(name,options)=>h('select',{name},options.map(([value,label,selected])=>h('option',{value,selected},label)));
     const dateInput=name=>input(name,data.allDay?(name==='end'?previousLocalDate(data.end.slice(0,10)):data.start.slice(0,10)):data[name],{type:data.allDay?'date':'datetime-local',step:data.allDay?1:600,min:MIN_DATE+(data.allDay?'':'T00:00'),max:data.allDay?MAX_DATE:name==='end'?MAX_EVENT_END:MAX_DATE+'T23:59',required:true});
     const fields=type==='event'?[h('label',{class:'toggle-row'},'終日',h('input',{name:'allDay',type:'checkbox',checked:data.allDay})),h('label',{},'開始',dateInput('start')),h('label',{},'終了',dateInput('end')),hint(data.allDay?'終了日を含みます':'24時間表記 · 通常は10分単位')]:[h('label',{},'期限 ',h('span',{class:'optional'},'任意'),input('due',data.due||'',{type:'date',min:MIN_DATE,max:MAX_DATE})),hint('名称だけでも保存できます。期限なしは「いつかやる」へ。')];
-    const repeat=select('repeat',Object.entries(REPEATS).filter(([key])=>!data.exceptionDate||key==='none').map(([key,label])=>[key,label,data.repeat===key]));
+    const repeat=select('repeat',Object.entries(type==='task'&&state.version===4?TASK_REPEATS:REPEATS)
+      .filter(([key])=>(!data.exceptionDate||key==='none')&&(!detachedOrigin||key==='none'))
+      .map(([key,label])=>[key,label,data.repeat===key]));
     const details=h('details',{},h('summary',{},'詳細設定'),h('label',{},'繰り返し',repeat),type==='event'&&h('label',{class:'toggle-row'},'1分単位で入力',h('input',{type:'checkbox',id:'minute-step'})),hint('毎月・毎年は基準日を維持し、存在しない日は月末にします。日付は2000〜2100年、予定は最大366日間です。'));
-    const range=original&&original.repeat!=='none'?h('label',{},'繰り返しの変更範囲',select('scope',[['one','今回だけ',!noNext],['all','すべて',noNext]])):null;
+    const allByDefault=preferredScope==='all'||noNext;
+    const range=original&&original.repeat!=='none'?h('label',{},'繰り返しの変更範囲',select('scope',[['one','今回だけ',!allByDefault],['all','すべて',allByDefault]])):null;
     const deleteRange=original?.exceptionDate?[h('label',{},'削除の範囲',select('deleteScope',[['one','この例外予定だけ',true],['all','元シリーズとすべての例外予定',false]])),hint('保存はこの例外予定だけを変更します。元シリーズとの関連付けは維持します。')]:null;
     const supportsNotification=NOTIFICATIONS_ENABLED&&window.location.origin===TEST_ORIGIN&&type==='event'&&data.repeat==='none'&&data.eventSeriesId===undefined&&data.exceptionDate===undefined;
     const setting=notificationSettings(data);
@@ -379,12 +675,30 @@ function openEditor(original=null,occurrence=null){
     }
     const form=h('form',{id:'entry-form'},h('div',{class:'sheet-handle'}),h('div',{class:'sheet-heading'},h('h2',{id:'editor-title'},original?'編集':'新しく追加'),textButton('×',{type:'button',class:'close',id:'close','aria-label':'閉じる'})),importEntry,h('label',{class:'title-input'},h('span',{},'名称'),input('title',data.title,{maxlength:160,required:true,placeholder:type==='event'?'どんな予定？':'やることをひとつ'})),h('div',{class:'entry-fields'},fields,details,range,deleteRange,notification,h('p',{id:'form-error',class:'error',role:'alert'})),h('div',{class:'sheet-bottom'},!original&&h('div',{class:'segment type-switch'},textButton('予定',{type:'button','data-type':'event','aria-pressed':type==='event'}),textButton('タスク',{type:'button','data-type':'task','aria-pressed':type==='task'})),h('button',{class:'save',type:'submit'},original?'変更を保存':'保存する',h('span',{},'✓')),original&&textButton('この項目を削除',{type:'button',class:'delete',id:'delete'})));
     replace(dialog,form);
+    if(type==='task'&&original&&state.version===4){
+      const series=taskSeriesFor(original),origin=detachedOrigin,fields=form.querySelector('.entry-fields');
+      const extra=taskSeriesDetails(series,original,entryBase,taskContext);
+      if(extra)fields.append(extra);
+      if(origin?.itemId||origin?.exhaustedTask){
+        const exception=origin.exceptions.find(value=>value.taskId===original.id);
+        const due=taskOccurrenceDate(origin,exception.slotNo);
+        const cancel=textButton('個別変更を取り消す',{type:'button',disabled:!due||due<taskContext.day||exception.originalDue<taskContext.day});
+        cancel.onclick=async()=>{if(await reinstateTask(origin,exception,entryBase,taskContext))dialog.close();};
+        fields.append(cancel);
+      }
+    }
     if(noNext)form.querySelector('.entry-fields').prepend(h('p',{class:'hint'},'対応範囲内に次回なし。期限や繰り返しを変更できます。'));
+    const deadline=type==='task'&&state.version===4?taskTimeFields(form.elements.due,data.dueTime,details):null;
     function capture(){
       const values=new FormData(form);data.title=values.get('title');data.repeat=values.get('repeat');
       if(supportsNotification){const setting=notificationFromLocal($('#event-notify-enabled').checked,$('#event-notify-at').value,original?.notification);if(setting.enabled||data.notification!==undefined)data.notification=setting;}
       if(type!=='event'||data.repeat!=='none'){if(data.notification?.enabled)throw Error('先に通知を解除し、Apple側のリマインダーも確認してください');delete data.notification;}
-      if(type==='task')data.due=values.get('due')||null;
+      if(type==='task'){
+        data.due=values.get('due')||null;
+        const value=deadline?.value();
+        if(value!==undefined)data.dueTime=value;
+        else delete data.dueTime;
+      }
       else{
         data.allDay=form.elements.start.type==='date';
         const start=values.get('start'),end=values.get('end');
@@ -396,7 +710,7 @@ function openEditor(original=null,occurrence=null){
     }
     if($('#event-notify-enabled'))$('#event-notify-enabled').onchange=()=>{$('#event-notify-at').disabled=!$('#event-notify-enabled').checked;};
     $('#close').onclick=()=>dialog.close();
-    document.querySelectorAll('[data-type]').forEach(button=>button.onclick=()=>{try{capture();type=button.dataset.type;if(!data.start)Object.assign(data,defaults(selected),{allDay:false});draw();}catch(error){$('#form-error').textContent=error.message;}});
+    document.querySelectorAll('[data-type]').forEach(button=>button.onclick=()=>{try{capture();type=button.dataset.type;if(type==='event'&&data.repeat==='month-end')data.repeat='none';if(!data.start)Object.assign(data,defaults(selected),{allDay:false});draw();}catch(error){$('#form-error').textContent=error.message;}});
     if(type==='event'){
       const timeControls=data.allDay?null:enhanceTimeFields(form);
       form.elements.start.onchange=()=>{
@@ -410,7 +724,7 @@ function openEditor(original=null,occurrence=null){
       form.elements.allDay.onchange=()=>{try{const allDay=form.elements.allDay.checked;capture();data.allDay=allDay;if(allDay){data.start=data.start.slice(0,10)+'T00:00';data.end=addDays(data.start.slice(0,10),1)+'T00:00';}else Object.assign(data,defaults(data.start.slice(0,10)));draw();}catch(error){$('#form-error').textContent=error.message;}};
       if(timeControls){$('#minute-step').checked=timeControls.precise;$('#minute-step').onchange=event=>timeControls.setPrecise(event.target.checked);}
     }
-    const dateControls=enhanceDateFields(form);
+    const dateControls=enhanceDateFields(form,{picker:true});
     if($('#event-shortcut'))$('#event-shortcut').onclick=()=>{
       try{
         capture();
@@ -427,6 +741,12 @@ function openEditor(original=null,occurrence=null){
         assertTarget(state.items);
         const deletionScope=scope(),expected=JSON.stringify(state.items.find(item=>item.id===original.id));
         if(!await confirmDeletion(original,deletionScope,occurrence))return;
+        if(state.version===4&&original.type==='task'&&(original.repeat!=='none'||detachedOrigin)){
+          const command=original.repeat==='none'?{kind:'remove-detached',itemId:original.id}:
+            {kind:deletionScope==='one'?'omit':'remove-series',...taskSlotRef(original)};
+          if(await saveTaskOperation(command,entryBase,taskContext))dialog.close();
+          return;
+        }
         if(await mutate(draft=>{
           assertTarget(draft.items);
           if(JSON.stringify(draft.items.find(item=>item.id===original.id))!==expected)throw Error('項目が変更されました。開き直してから削除してください');
@@ -446,11 +766,25 @@ function openEditor(original=null,occurrence=null){
           (original.repeat!=='none'||original.exceptionDate!==undefined)&&date.slice(0,10)===current.start.slice(0,10);
         const dueDay=Number(date.slice(8,10)),dueMonth=Number(date.slice(5,7));
         let item={...data,type,title:data.title.trim()};
+        if(type!=='task')delete item.dueTime;
         if(!keepEventAnchor){
           item.anchorDay=keepTaskAnchor?(original.anchorDay??dueDay):dueDay;
           item.anchorMonth=keepTaskAnchor?(original.anchorMonth??dueMonth):dueMonth;
         }
         validateItem(item);
+        if(type==='task'&&state.version===4&&(item.repeat!=='none'||original?.repeat&&original.repeat!=='none'||detachedOrigin)){
+          let command;
+          if(original?.repeat&&original.repeat!=='none'){
+            const ref=taskSlotRef(original);
+            command=one?{kind:'detach',...ref,title:item.title,newDue:item.due,dueTime:item.dueTime}:
+              {kind:'edit-series',...ref,title:item.title,newDue:item.due,repeat:item.repeat,dueTime:item.dueTime};
+            if(!one&&(item.repeat!==original.repeat||item.due!==original.due)&&
+              await chooseTaskAction('系列全体を変更',`新しい初回期限 ${item.due||'なし'}。完了履歴と独立タスクは保持します。`,[['save','変更する']])!=='save')return;
+          }else if(detachedOrigin)command={kind:'edit-detached',itemId:original.id,title:item.title,newDue:item.due,dueTime:item.dueTime};
+          else command={kind:'add-series',itemId:original?.id,title:item.title,due:item.due,repeat:item.repeat,dueTime:item.dueTime};
+          if(await saveTaskOperation(command,entryBase,taskContext))dialog.close();
+          return;
+        }
         if(one){item={...item,id:newId(),repeat:'none',excluded:[]};delete item.seriesId;}
         else if(original&&original.repeat!=='none'&&type==='event'&&current){
           if(item.start===current.start&&item.end===current.end&&item.allDay===original.allDay){
@@ -462,14 +796,31 @@ function openEditor(original=null,occurrence=null){
           }
           if(!keepEventAnchor){item.anchorDay=Number(item.start.slice(8,10));item.anchorMonth=Number(item.start.slice(5,7));}
         }
-        if(await mutate(draft=>{assertTarget(draft.items);if(item.notification!==undefined)draft.version=Math.max(draft.version,2);if(one){if(type==='event')editEventOccurrence(draft,original.id,item,occurrence);else{removeItem(draft,original.id,scope());draft.items.push(item);}}else{draft.items=draft.items.filter(existing=>existing.id!==item.id);draft.items.push(item);}rollTasks(draft);},entryBase)){dialog.close();render();notify(NOTIFICATIONS_ENABLED?'アプリ内に保存しました。通知の反映は別操作です':'保存と読み戻し確認が完了しました');if(NOTIFICATIONS_ENABLED&&window.location.origin===TEST_ORIGIN&&eligibleEvent(item)&&item.notification?.enabled)openEditor(store.state.items.find(saved=>saved.id===item.id));}
+        if(await mutate(draft=>{assertTarget(draft.items);if(item.notification!==undefined)draft.version=Math.max(draft.version,2);if(one){if(type==='event')editEventOccurrence(draft,original.id,item,occurrence);else{removeItem(draft,original.id,scope());draft.items.push(item);}}else if(original){draft.items=draft.items.map(existing=>existing.id===item.id?item:existing);}else{draft.items.push(item);}rollTasks(draft);},entryBase)){dialog.close();render();notify(NOTIFICATIONS_ENABLED?'アプリ内に保存しました。通知の反映は別操作です':'保存と読み戻し確認が完了しました');if(NOTIFICATIONS_ENABLED&&window.location.origin===TEST_ORIGIN&&eligibleEvent(item)&&item.notification?.enabled)openEditor(store.state.items.find(saved=>saved.id===item.id));}
       }catch(error){$('#form-error').textContent=error.message;}
     };
   }
   draw();dialog.showModal();
 }
 $('#editor').addEventListener('click',event=>{if(event.target===$('#editor')){const rect=event.target.getBoundingClientRect();if(event.clientY<rect.top||event.clientX<rect.left||event.clientX>rect.right)event.target.close();}});
+$('#editor').addEventListener('close',event=>{
+  if(event.target.open)return;
+  const origin=editorReturnFocus;
+  editorReturnFocus=undefined;
+  if(!origin||document.activeElement?.closest('dialog[open]'))return;
+  const {control,calendarControl,section}=origin;
+  if(calendarControl){focusCalendarControl(calendarControl);return;}
+  const match=control.dataset.edit&&[...document.querySelectorAll(section+' [data-edit]:not(:disabled)')]
+    .find(button=>button.dataset.edit===control.dataset.edit&&button.dataset.occurrence===control.dataset.occurrence);
+  const target=control.isConnected&&!control.disabled?control:match||(control.id==='add'&&$('#add'));
+  if(target&&!target.disabled)target.focus({preventScroll:true});
+  else if($('#schedule-calendar'))focusCalendarControl(null);
+  else $('.back')?.focus({preventScroll:true});
+});
 async function refreshAndRoll(){
+  const readClock=taskOperationContext();
+  if(!sameTaskClock(readClock,refreshClock))calendarRequests.cancel(true);
+  scheduleDateRefresh();
   const editor=$('#editor'),initialSession=editor.open?editor.entrySession:null;
   const generation=++editorReadGeneration;
   calendarRefreshes++;
@@ -483,10 +834,12 @@ async function refreshAndRoll(){
   try{
     upgrade.refresh();
     const result=await refreshNotificationStore(store,()=>window.location.hash);
+    if(result.ok&&store.status==='ready'&&generation===editorReadGeneration&&sameTaskClock(readClock,taskOperationContext()))
+      taskViewClock=readClock;
     calendarReadFailed=false;
     readFailed=store.status!=='ready';
     if(revision!==store.revision){
-      $('#delete-confirm').close('cancel');
+      cancelTaskChoice();
       if(editor.open&&!editor.entrySession?.usedImport&&
         (editor.entrySession===initialSession||!editor.entrySession?.isNew))editor.close();
     }
@@ -503,17 +856,49 @@ async function refreshAndRoll(){
   }
   updateApp();
 }
+function scheduleDateRefresh(){
+  clearTimeout(dayRefreshTimer);
+  const now=new Date(),next=new Date(now);
+  refreshClock=taskOperationContext(now);
+  next.setHours(24,0,0,0);
+  dayRefreshTimer=setTimeout(refreshAndRoll,Math.max(100,next.getTime()-now.getTime()));
+  dayRefreshTimer?.unref?.();
+}
+function scheduleDeadlineRefresh(){
+  clearTimeout(deadlineRefreshTimer);
+  const now=new Date(),today=dateKey(now);
+  const timed=state.items.filter(item=>item.type==='task'&&item.due===today&&item.dueTime);
+  const tick=()=>{
+    if(document.hidden)return;
+    const context=taskOperationContext();
+    if(refreshClock.day!==context.day||refreshClock.zone!==context.zone){refreshAndRoll();return;}
+    const current=new Date();
+    if(timed.some(item=>taskOverdue(item,now)!==taskOverdue(item,current)))render();
+    scheduleDeadlineRefresh();
+  };
+  deadlineRefreshTimer=setTimeout(tick,60001-(now.getSeconds()*1000+now.getMilliseconds()));
+  deadlineRefreshTimer?.unref?.();
+}
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshAndRoll();});
+window.addEventListener('pageshow',event=>{if(event.persisted)refreshAndRoll();});
 window.addEventListener('focus',()=>{
-  if(calendarTimeZone!==new Intl.DateTimeFormat().resolvedOptions().timeZone)updateCalendar();
+  const context=taskOperationContext();
+  if(refreshClock.day!==context.day||refreshClock.zone!==context.zone)refreshAndRoll();
+  else if(state.items.some(item=>item.type==='task'&&item.due===context.day&&item.dueTime)){render();scheduleDeadlineRefresh();}
+  else if(calendarTimeZone!==context.zone)updateCalendar();
   batchImport.changed();
 });
-window.addEventListener('storage',event=>{if(event.key===UPGRADE_KEY){upgrade.refresh();render();}else if(event.key===null||event.key===STORAGE_KEY||event.key===META_KEY||event.key===REMOVAL_KEY)refreshAndRoll();});
+window.addEventListener('storage',event=>{
+  if(event.key===UPGRADE_KEY){upgrade.refresh();render();}
+  else if(event.key===null||event.key===store.dataKey||event.key===store.metaKey||event.key===REMOVAL_KEY||
+    store.upgradeV4&&(event.key===V4_STATE_KEY||event.key===STORAGE_KEY&&store.readKey===STORAGE_KEY))refreshAndRoll();
+});
 render();
 const bootResult=await bootNotificationStore(store,()=>window.location.hash);
 calendarBooting=false;
 if(!bootResult.ok)notify(bootResult.message);
 updateApp();
+if(store.upgradeV4)scheduleDateRefresh();
 
 if(NOTIFICATIONS_ENABLED){
   window.addEventListener('hashchange',()=>connectionUI.receiveLocation());

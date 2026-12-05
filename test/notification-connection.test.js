@@ -98,7 +98,9 @@ test('callback in an empty or different Safari/PWA partition cannot seed, merge 
 });
 test('v1-v3 backups still decode, restored unknown requests are suspended and cannot accept stale results',async()=>{
   const f=await paired();await enable(f);await f.connection.prepare(true);const text=JSON.stringify(receiptFor(f));
-  const source=await readBackupFile((await createBackup(f.store.state,now)).file);await f.store.restore(f.store.preview(source),{replace:true});assert.equal(rec(f).pending.status,'suspended');await assert.rejects(f.connection.accept(text,{consent:true}));await assert.rejects(f.connection.prepare(true));
+  const source=await readBackupFile((await createBackup(f.store.state,now)).file);
+  await f.store.confirmBackup(await f.store.backup());
+  await f.store.restore(f.store.preview(source),{replace:true});assert.equal(rec(f).pending.status,'suspended');await assert.rejects(f.connection.accept(text,{consent:true}));await assert.rejects(f.connection.prepare(true));
   for(const version of [1,2]){const old=seed('2026-11-22');old.version=version;assert.equal((await readBackupFile((await createBackup(old,now)).file)).data.version,version);}
 });
 test('connection test cannot operate normal user records or consent-free requests',async()=>{
@@ -279,5 +281,6 @@ test('empty or another storage partition cannot import verification and restored
   const f=await inFlight(),text=JSON.stringify(readback(f)),hash=RESULT_PREFIX+encodeURIComponent(text);
   for(const other of [await setup({empty:true}),await inFlight()]){const raw=other.map.get(STORAGE_KEY);await bootNotificationStore(other.store,hash);await assert.rejects(other.connection.accept(text,verifyOptions));assert.equal(other.map.get(STORAGE_KEY),raw);}
   const backup=await createBackup(f.store.state,now),source=await readBackupFile(backup.file);assert.equal(source.data.version,3);
+  await f.store.confirmBackup(await f.store.backup());
   await f.store.restore(f.store.preview(source),{replace:true});await assert.rejects(f.connection.accept(text,verifyOptions));await assert.rejects(f.connection.prepareVerification(true));assert.equal(rec(f).pending.status,'suspended');
 });

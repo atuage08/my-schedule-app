@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {ScheduleStore} from '../src/storage.js';
-import {seed,serializeState,STORAGE_KEY,removeItem} from '../src/model.js';
+import {seed,serializeState,STORAGE_KEY,removeItem,upgradeStateToV4} from '../src/model.js';
 import {REMOVAL_KEY,REMOVAL_READY,REMOVAL_SHORTCUT,readRemovals,removalEligible,removalPayload,removalURL} from '../src/notification-removals.js';
 const now=new Date('2026-11-17T03:00:00.000Z');
 async function fixture(){
@@ -68,6 +68,17 @@ test('deletion transport is disabled and can never use the existing upsert short
   const f=await fixture();await save(f.store,off);const entry=f.store.removalStatus().entries[0];assert.equal(REMOVAL_READY,false);assert.equal(REMOVAL_SHORTCUT,'マイスケジュール通知解除テスト');
   for(let i=0;i<2;i++)assert.throws(()=>removalURL({origin:'https://my-schedule-test.pages.dev',store:f.store,operationId:entry.operationId}),/検証が終わるまで/);
   assert.equal(f.store.removalStatus().entries[0].operationId,entry.operationId);
+});
+test('legacy deletion transport separately rejects v4 pending jobs awaiting reconciliation',async()=>{
+  const f=await fixture();
+  assert.equal((await save(f.store,off)).ok,true);
+  const [entry]=f.store.removalStatus().entries;
+  const raw=f.map.get(REMOVAL_KEY);
+  f.map.set(STORAGE_KEY,serializeState(upgradeStateToV4(f.store.state,'fictional-v4')));
+  await f.store.refresh();
+  assert.equal(removalEligible(entry,f.store.state),false);
+  assert.throws(()=>removalURL({origin:'http://127.0.0.1',store:f.store,operationId:entry.operationId}),/再照合/);
+  assert.equal(f.map.get(REMOVAL_KEY),raw);
 });
 test('queue tracking is opt-in; tasks and recurring events never create removal jobs',async()=>{
   const f=await fixture();await f.store.mutate(off);assert.equal(f.map.has(REMOVAL_KEY),false);

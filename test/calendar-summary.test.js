@@ -160,10 +160,10 @@ test('daily totals agree with the agenda through overlapping slots, moved except
       const dayAfterStart=new Date(row.start.slice(0,10)+'T00:00Z');
       dayAfterStart.setUTCDate(dayAfterStart.getUTCDate()+1);
       const multi=row.warning!=='clock'&&(endDay?endDay>dayAfterStart.toISOString().slice(0,10):row.end.slice(0,10)>row.start.slice(0,10));
-      return [multi?0:row.allDay?3:1,row.start,row.exceptionDate??row.occurrence,row.id];
+      return [multi?0:row.allDay?3:1,row.start,row.exceptionDate??row.occurrence,row.id,row.end];
     });
     if(dated.due===day.date)ordered.push([2,day.date+'T00:00','',dated.id]);
-    ordered.sort((a,b)=>a[0]-b[0]||a[1].localeCompare(b[1])||a[2].localeCompare(b[2])||a[3].localeCompare(b[3]));
+    ordered.sort((a,b)=>a[0]-b[0]||(a[0]===0?(a[1].slice(0,10).localeCompare(b[1].slice(0,10))||b[4].localeCompare(a[4])):0)||a[1].localeCompare(b[1])||a[2].localeCompare(b[2])||a[3].localeCompare(b[3]));
     assert.deepEqual(day.top.map(entry=>[entry.occurrenceDate??'',entry.id]),ordered.slice(0,2).map(entry=>[entry[2],entry[3]]));
   }
   assert.ok(!agendaPage(items,'2100-12-28').rows.some(row=>row.id==='series'&&row.occurrence==='2100-12-26'));

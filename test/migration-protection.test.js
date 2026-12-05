@@ -58,10 +58,12 @@ test('retained v1 exports as v1, can be explicitly restored, and does not change
   const artifact=await f.store.migrationBackup(0);assert.equal(f.map.get(STORAGE_KEY),active);assert.equal(f.map.get(META_KEY),meta);
   const source=await readBackupFile(artifact.file);assert.equal(source.data.version,1);assert.deepEqual(source.data,f.data);
   const preview=f.store.preview(source);assert.equal((await f.store.restore(preview,{replace:false})).ok,false);assert.equal(f.map.get(STORAGE_KEY),active);
+  await f.store.confirmBackup(await f.store.backup());
   assert.equal((await f.store.restore(preview,{replace:true})).ok,true);assert.equal(f.store.state.version,1);assert.deepEqual(f.store.state.history,f.data.history);assert.ok(f.map.has(MIGRATION_KEY));
 });
 test('restoring a v2 backup over healthy v1 also preserves its preimage',async()=>{
   const f=await fixture(),data=seed('2026-11-17');data.version=2;data.items[0].notification={...setting};
+  await f.store.confirmBackup(await f.store.backup());
   const source=await readBackupFile((await createBackup(data,now)).file);
   assert.equal((await f.store.restore(f.store.preview(source),{replace:true})).ok,true);assert.equal(JSON.parse(f.map.get(MIGRATION_KEY)).entries[0].raw,f.raw);
 });

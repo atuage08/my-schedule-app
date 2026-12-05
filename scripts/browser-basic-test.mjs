@@ -103,7 +103,11 @@ try{
     for(const element of textElements)element.style.removeProperty('font-size');
     const icon=document.querySelector('.brand-mark'),iconStyle=getComputedStyle(icon),box=icon.getBoundingClientRect();
     const url=new URL('./apple-touch-icon-v1.png',location.href).href;
-    if(iconStyle.backgroundImage!=='url("'+url+'")'||iconStyle.backgroundSize!=='contain'||box.width<44||box.height<44)return false;
+    if(iconStyle.backgroundImage!=='url("'+url+'")'||iconStyle.backgroundSize!=='contain'||box.width!==36||box.height!==36)return false;
+    const today=document.querySelector('[data-today]'),header=today.closest('header');
+    const headerStyle=getComputedStyle(header);
+    if(!buttonFits(today,header.getBoundingClientRect().right-parseFloat(headerStyle.paddingRight))||
+      headerStyle.position==='fixed'||header.querySelector('.prototype,.brand p'))return false;
     const image=new Image();image.src=url;await image.decode();
     return image.naturalWidth===180&&image.naturalHeight===180&&document.querySelector('.brand h1').textContent==='マイスケジュール';
   })()`,awaitPromise:true,returnByValue:true},sessionId);
@@ -183,6 +187,12 @@ try{
         box.width>=44&&box.height>=44&&box.left>=dialogBox.left&&box.right<=dialogBox.right);
     })||dialog.scrollWidth>dialog.clientWidth+1||getComputedStyle(form.querySelector('.sheet-bottom')).position!=='sticky')return false;
     if(!fits())return false;
+    const toggle=form.querySelector('.date-picker-toggle');
+    toggle.click();
+    const picker=form.querySelector('.date-picker'),pickerBox=picker.getBoundingClientRect();
+    if(picker.hidden||pickerBox.left<0||pickerBox.right>innerWidth||picker.scrollWidth>picker.clientWidth+1)return false;
+    if([...picker.querySelectorAll('.date-picker-grid button')].some(button=>button.getBoundingClientRect().height<44))return false;
+    toggle.click();
     form.elements.allDay.checked=true;form.elements.allDay.dispatchEvent(new Event('change'));
     if(!fits())return false;
     document.querySelector('[data-type=task]').click();
@@ -207,14 +217,14 @@ try{
   const baseline=await measureAgenda();
   const initialStart=performance.now();
   const largeAgenda=await command('Runtime.evaluate',{expression:`(async()=>{
-    const {STORAGE_KEY}=await import('./src/model.js');
+    const {V4_STORAGE_KEY:STORAGE_KEY}=await import('./src/model.js');
     document.querySelector('#close').click();
     history.replaceState(null,'',location.pathname);
     const items=Array.from({length:1000},(_,i)=>({
       id:'large-'+String(i).padStart(4,'0'),type:'event',title:'架空の負荷試験 '+i,
       start:'2026-01-01T00:00',end:'2027-01-02T00:00',allDay:false,repeat:'daily',excluded:[]
     }));
-    const raw=JSON.stringify({version:1,items,history:[]});
+    const raw=JSON.stringify({version:4,items,history:[],taskSeries:[],saveGeneration:'fictional-agenda',saveRevision:'fictional-agenda'});
     localStorage.setItem(STORAGE_KEY,raw);
     const Clock=globalThis.Date,instant=new Clock('2027-01-01T12:00').getTime();
     globalThis.Date=class extends Clock{constructor(...args){super(...(args.length?args:[instant]));}static now(){return instant;}};
@@ -265,12 +275,12 @@ try{
   console.log('1000 long daily series at 320px: '+JSON.stringify({initialMs,pageMs,editorAndReturnMs,baseline,firstPage,afterNavigation,visibleRows:loaded.rows}));
 
   const heavyCalendar=await command('Runtime.evaluate',{expression:`(async()=>{
-    const {STORAGE_KEY}=await import('./src/model.js');
+    const {V4_STORAGE_KEY:STORAGE_KEY}=await import('./src/model.js');
     const items=JSON.parse(localStorage.getItem(STORAGE_KEY)).items.map((item,index)=>{
       const time=String(Math.floor(index/60)).padStart(2,'0')+':'+String(index%60).padStart(2,'0');
       return {...item,id:'staggered-'+item.id,start:'2026-01-01T'+time,end:'2027-01-02T'+time};
     });
-    localStorage.setItem(STORAGE_KEY,JSON.stringify({version:1,items,history:[]}));
+    localStorage.setItem(STORAGE_KEY,JSON.stringify({version:4,items,history:[],taskSeries:[],saveGeneration:'fictional-calendar',saveRevision:'fictional-calendar'}));
     window.dispatchEvent(new StorageEvent('storage',{key:STORAGE_KEY}));
     const Clock=globalThis.Date,may=new Clock('2027-05-01T12:00').getTime();
     globalThis.Date=class extends Clock{constructor(...args){super(...(args.length?args:[may]));}static now(){return may;}};
@@ -284,18 +294,19 @@ try{
     return {loading,days:calendar.querySelectorAll('[data-day]').length,first:calendar.dataset.calendarFirst};
   })()`,awaitPromise:true,returnByValue:true},sessionId);
   const may=heavyCalendar.result?.value;
-  if(!may?.loading||may.days!==42||may.first!=='2027-04-26')throw Error('42-day calendar did not start in a pending state: '+JSON.stringify(may));
+  if(!may?.loading||may.days!==42||may.first!=='2027-04-25')throw Error('42-day calendar did not start in a pending state: '+JSON.stringify(may));
   const inputStart=performance.now();
   await command('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,text:'\r'},sessionId);
   await command('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13},sessionId);
   const navigated=await command('Runtime.evaluate',{expression:`(()=>{
     const calendar=document.querySelector('#schedule-calendar');
     const status=calendar.dataset.calendarStatus;
+    const selectionPreserved=document.querySelector('.agenda h2').textContent.includes('2027年5月1日');
     calendar.querySelector('[data-day="2027-06-08"]')?.click();
-    return {status,first:calendar.dataset.calendarFirst,selected:document.querySelector('.day[aria-pressed=true]')?.dataset.day};
+    return {status,first:calendar.dataset.calendarFirst,selectionPreserved,selected:document.querySelector('.day[aria-pressed=true]')?.dataset.day};
   })()`,returnByValue:true},sessionId);
   const during=navigated.result?.value;
-  if(during?.status!=='loading'||during.first!=='2027-05-31'||during.selected!=='2027-06-08')
+  if(during?.status!=='loading'||during.first!=='2027-05-30'||!during.selectionPreserved||during.selected!=='2027-06-08')
     throw Error('Calendar input was unavailable during a heavy request: '+JSON.stringify(during));
   const inputMs=Math.round(performance.now()-inputStart);
   async function waitForHeavyCalendar(date){
@@ -313,7 +324,7 @@ try{
   }
   const finishStart=performance.now();
   const calendarResult=await waitForHeavyCalendar('2027-06-08');
-  if(calendarResult?.status!=='ready'||calendarResult.first!=='2027-05-31'||calendarResult.selected!=='true'||!calendarResult.count)
+  if(calendarResult?.status!=='ready'||calendarResult.first!=='2027-05-30'||calendarResult.selected!=='true'||!calendarResult.count)
     throw Error('Heavy calendar published an incomplete or obsolete result: '+JSON.stringify(calendarResult));
   const finishMs=Math.round(performance.now()-finishStart);
   for(const width of [320,390,430]){
@@ -328,21 +339,53 @@ try{
   }
   await command('Emulation.setDeviceMetricsOverride',{width:320,height:844,deviceScaleFactor:1,mobile:true},sessionId);
   const fullStart=performance.now();
-  await command('Runtime.evaluate',{expression:`document.querySelector('[data-nav="-1"]').click()`},sessionId);
+  await command('Runtime.evaluate',{expression:`document.querySelector('[data-nav="-1"]').click();document.querySelector('[data-day="2027-05-01"]').click()`},sessionId);
   const fullCalendar=await waitForHeavyCalendar('2027-05-01');
   const full42Ms=Math.round(performance.now()-fullStart);
-  if(fullCalendar?.status!=='ready'||fullCalendar.first!=='2027-04-26'||fullCalendar.selected!=='true'||!fullCalendar.count)
+  if(fullCalendar?.status!=='ready'||fullCalendar.first!=='2027-04-25'||fullCalendar.selected!=='true'||!fullCalendar.count)
     throw Error('42-day calendar did not finish on the latest range: '+JSON.stringify(fullCalendar));
+  const allHeavyDays=await command('Runtime.evaluate',{expression:`(()=>{
+    const weeks=[...document.querySelectorAll('.calendar-week')];
+    return weeks.length===6&&weeks.every(week=>[...week.querySelectorAll('.calendar-day')].every((day,index)=>{
+      const column=index+1;
+      const top=[...week.querySelectorAll('.calendar-bar')].filter(bar=>
+        Number(bar.dataset.calendarStart)<=column&&Number(bar.dataset.calendarEnd)>column);
+      const titles=top.map(bar=>bar.getAttribute('data-calendar-bar')).map(value=>JSON.parse(value)[0]).sort();
+      const hidden=week.querySelector('.calendar-more[data-calendar-start="'+column+'"]');
+      return day.getAttribute('aria-label').includes('366999件')&&hidden.textContent==='＋366997件'&&
+        titles.join(',')==='staggered-large-0998,staggered-large-0999'&&
+        new Set(top.map(bar=>bar.dataset.calendarLane)).size===2;
+    }));
+  })()`,returnByValue:true},sessionId);
+  if(allHeavyDays.result?.value!==true)throw Error('42-day totals, top two, overflow or lanes differed from the fixture expectation');
   console.log('Calendar month at 320/390/430px and 1000 distinct daily schedules passed: '+JSON.stringify({inputMs,finishMs,full42Ms}));
+  const annualStart=performance.now();
+  await command('Runtime.evaluate',{expression:`document.querySelector('[data-mode=year]').click()`},sessionId);
+  let annual;
+  for(let attempt=0;attempt<350;attempt++){
+    const result=await command('Runtime.evaluate',{expression:`(()=>{
+      const calendar=document.querySelector('#schedule-calendar'),months=[...calendar.querySelectorAll('.year-month')];
+      return {status:calendar.dataset.calendarStatus,months:months.length,hasBars:!!calendar.querySelector('.calendar-bar'),
+        columns:getComputedStyle(calendar.querySelector('.year-calendar')).gridTemplateColumns.split(' ').length,
+        allMarked:months.every(month=>month.querySelector('.event-mark')),fits:document.scrollingElement.scrollWidth<=320};
+    })()`,returnByValue:true},sessionId);
+    annual=result.result?.value;
+    if(annual?.status!=='loading')break;
+    await new Promise(resolve=>setTimeout(resolve,30));
+  }
+  if(annual?.status!=='ready'||annual.months!==12||annual.columns!==2||annual.hasBars||!annual.allMarked||!annual.fits)
+    throw Error('Annual calendar marks or layout failed: '+JSON.stringify(annual));
+  console.log('Annual calendar with 1000 daily schedules at 320px passed: '+Math.round(performance.now()-annualStart)+'ms');
+  await command('Runtime.evaluate',{expression:`document.querySelector('[data-view-month="2027-05"]').click()`},sessionId);
 
   const loadTasks=await command('Runtime.evaluate',{expression:`(async()=>{
-    const {STORAGE_KEY}=await import('./src/model.js');
+    const {V4_STORAGE_KEY:STORAGE_KEY}=await import('./src/model.js');
     const before=performance.now();
     const items=Array.from({length:1000},(_,i)=>({
       id:'bulk-task-'+String(i).padStart(4,'0'),type:'task',due:'2027-05-01',pinned:false,repeat:'none',excluded:[],
       title:i===0?'A9'.repeat(80):i===1?'長い日本語の架空タスク名'.repeat(12):'架空タスク '+i
     }));
-    const raw=JSON.stringify({version:1,items,history:[]});
+    const raw=JSON.stringify({version:4,items,history:[],taskSeries:[],saveGeneration:'fictional-tasks',saveRevision:'fictional-tasks'});
     sessionStorage.setItem('bulk-task-snapshot',raw);
     localStorage.setItem(STORAGE_KEY,raw);
     const active=document.querySelector('[data-nav="1"]');
@@ -354,11 +397,11 @@ try{
     const root=document.querySelector('.selected-date-tasks');
     return {initialMs:Math.round(performance.now()-before),rows:rows().length,
       elements:root?.querySelectorAll('*').length,pageElements:document.querySelectorAll('*').length,
-      position:document.querySelector('#task-page-position')?.textContent,
+      position:document.querySelector('[data-task-expand]')?.textContent,
       focused:document.activeElement===document.querySelector('[data-nav="1"]')&&!active.isConnected};
   })()`,awaitPromise:true,returnByValue:true},sessionId);
   const bulk=loadTasks.result?.value;
-  if(bulk?.rows!==50||bulk.position!=='1 / 20ページ'||!bulk.focused)
+  if(bulk?.rows!==5||bulk.position!=='残り995件を表示'||!bulk.focused)
     throw Error('Maximum-size task list or focus restoration failed: '+JSON.stringify(bulk));
   // Use a real key event after the simulated storage event to exercise restored focus.
   const enter=async()=>{
@@ -367,38 +410,30 @@ try{
   };
   await enter();
   const nextMonth=await command('Runtime.evaluate',{expression:`(()=>{
-    if(document.querySelector('#schedule-calendar').dataset.calendarFirst!=='2027-05-31')return false;
+    if(document.querySelector('#schedule-calendar').dataset.calendarFirst!=='2027-05-30')return false;
     document.querySelector('[data-nav="-1"]').click();
-    document.querySelector('[data-task-page=next]').focus();
+    document.querySelector('[data-task-expand]').focus();
     return true;
   })()`,returnByValue:true},sessionId);
   if(nextMonth.result?.value!==true)throw Error('Restored month navigation did not respond to Enter');
   const taskPageStart=performance.now();
   await enter();
-  const focusedTaskPage=await command('Runtime.evaluate',{expression:`document.querySelector('#task-page-position')?.textContent==='2 / 20ページ'&&
-    document.activeElement===document.querySelector('[data-task-page=next]')`,returnByValue:true},sessionId);
+  const focusedTaskPage=await command('Runtime.evaluate',{expression:`document.querySelector('[data-task-expand]')?.getAttribute('aria-expanded')==='true'&&
+    document.activeElement===document.querySelector('[data-task-expand]')`,returnByValue:true},sessionId);
   const taskTurnMs=Math.round(performance.now()-taskPageStart);
-  if(focusedTaskPage.result?.value!==true)throw Error('Keyboard task pagination did not move to page 2');
+  if(focusedTaskPage.result?.value!==true)throw Error('Keyboard task expansion lost focus');
   const verifyBulkPages=await command('Runtime.evaluate',{expression:`(()=>{
     const ids=()=>[...document.querySelectorAll('.selected-date-tasks [data-edit]')].map(el=>el.dataset.edit);
-    const position=()=>document.querySelector('#task-page-position').textContent;
-    const pager=direction=>document.querySelector('[data-task-page='+direction+']');
-    pager('previous').click();
-    const seen=[];
-    for(let page=1;page<=20;page++){
-      const visible=ids();
-      if(visible.length!==50||position()!==page+' / 20ページ')return {error:'page '+page};
-      seen.push(...visible);
-      if(page<20)pager('next').click();
-    }
-    if(!pager('next').disabled||!seen.every((id,i)=>id==='bulk-task-'+String(i).padStart(4,'0')))return {error:'order, loss, or duplication'};
-    if(document.activeElement!==pager('previous'))return {error:'final-page focus'};
-    while(!pager('previous').disabled)pager('previous').click();
+    const toggle=()=>document.querySelector('[data-task-expand]');
+    const seen=ids();
+    if(seen.length!==1000||!seen.every((id,i)=>id==='bulk-task-'+String(i).padStart(4,'0')))return {error:'order, loss, or duplication'};
+    if(document.activeElement!==toggle())return {error:'expanded focus'};
+    toggle().click();
     return {rows:ids().length,first:ids()[0]};
   })()`,returnByValue:true},sessionId);
   const taskRun=verifyBulkPages.result?.value;
-  if(taskRun?.rows!==50||taskRun.first!=='bulk-task-0000')
-    throw Error('Maximum-size task pagination failed: '+JSON.stringify(taskRun));
+  if(taskRun?.rows!==5||taskRun.first!=='bulk-task-0000')
+    throw Error('Maximum-size task expansion failed: '+JSON.stringify(taskRun));
   for(const width of [320,390,430]){
     await command('Emulation.setDeviceMetricsOverride',{width,height:844,deviceScaleFactor:1,mobile:true},sessionId);
     const taskLayout=await command('Runtime.evaluate',{expression:`(()=>{
@@ -420,7 +455,7 @@ try{
       throw Error('Task title overflow at '+width+'px: '+JSON.stringify(taskLayout.result?.value));
   }
   const rawPreserved=await command('Runtime.evaluate',{expression:`(async()=>{
-    const {STORAGE_KEY}=await import('./src/model.js');
+    const {V4_STORAGE_KEY:STORAGE_KEY}=await import('./src/model.js');
     return localStorage.getItem(STORAGE_KEY)===sessionStorage.getItem('bulk-task-snapshot');
   })()`,awaitPromise:true,returnByValue:true},sessionId);
   if(rawPreserved.result?.value!==true)throw Error('Task page navigation changed saved data');
@@ -491,6 +526,250 @@ try{
     document.activeElement===document.querySelector('#batch-keep')`,returnByValue:true},sessionId);
   if(escape.result?.value!==true)throw Error('Escape should ask before discarding the import draft');
   console.log('Batch import at 320/390/430px, 200% text and keyboard checks passed: '+JSON.stringify(batchSetup.result.value));
+
+  const {browserContextId:reviewContext}=await command('Target.createBrowserContext');
+  try{
+    const {targetId:reviewTarget}=await command('Target.createTarget',{url:'about:blank',browserContextId:reviewContext});
+    const {sessionId:reviewSession}=await command('Target.attachToTarget',{targetId:reviewTarget,flatten:true});
+    await command('Page.enable',{},reviewSession);
+    await command('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true},reviewSession);
+    await command('Emulation.setTimezoneOverride',{timezoneId:'Asia/Tokyo'},reviewSession);
+    await command('Page.addScriptToEvaluateOnNewDocument',{source:`{
+      const Clock=Date;let now=new Clock('2026-12-10T12:00').getTime();
+      globalThis.setReviewDay=day=>{now=new Clock(day+'T12:00').getTime();};
+      globalThis.Date=class extends Clock{
+        constructor(...args){super(...(args.length?args:[now]));}
+        static now(){return now;}
+      };
+      const task={id:'review-clock',type:'task',title:'架空の日次タスク',due:'2026-12-11',repeat:'daily',pinned:false,excluded:[]};
+      const dated={...task,id:'review-time',repeat:'none',due:'2026-12-14',dueTime:'23:59'};
+      const rule={fromSlot:0,base:task.due,repeat:'daily',anchorDay:11,anchorMonth:12,generation:'review-rule'};
+      const series={seriesId:task.id,itemId:task.id,currentSlot:0,rules:[rule],exceptions:[]};
+      localStorage.setItem('my-schedule.v4-activation.v1','{"version":1,"phase":"active"}');
+      localStorage.setItem('my-schedule.prototype.v4',JSON.stringify({version:4,items:[task,dated],history:[],
+        taskSeries:[series],saveGeneration:'review-generation',saveRevision:'review-revision'}));
+    }`},reviewSession);
+    await command('Page.navigate',{url:url+'index.html'},reviewSession);
+    await command('Page.bringToFront',{},reviewSession);
+    const evaluate=async expression=>{
+      const result=await command('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true},reviewSession);
+      if(result.exceptionDetails)throw Error(result.exceptionDetails.exception?.description||result.exceptionDetails.text);
+      return result.result.value;
+    };
+    const pause=()=>new Promise(resolve=>setTimeout(resolve,25));
+    let taskReady=false;
+    for(let i=0;i<200&&!taskReady;i++){
+      taskReady=await evaluate(`!!document.querySelector('[data-edit=review-time]:not(:disabled)')`);
+      if(!taskReady)await pause();
+    }
+    if(!taskReady)throw Error('Phase 3 review fixture did not load: '+await evaluate(
+      `JSON.stringify({seeded:typeof setReviewDay,status:document.querySelector('#schedule-calendar')?.dataset.calendarStatus,
+        message:document.querySelector('#notice')?.textContent,taskIds:[...document.querySelectorAll('[data-edit]')].map(button=>button.dataset.edit)})`));
+    await evaluate(`document.querySelector('[data-edit=review-time]').click();document.querySelector('#entry-form [name=due]').focus()`);
+    for(const type of ['keyDown','keyUp'])await command('Input.dispatchKeyEvent',{type,key:'Backspace',code:'Backspace',windowsVirtualKeyCode:8},reviewSession);
+    const timeRetained=await evaluate(`(async()=>{
+      const form=document.querySelector('#entry-form'),due=form.elements.due;
+      const partial=due.validity.badInput&&!form.checkValidity();
+      due.value='2026-12-15';due.dispatchEvent(new Event('input',{bubbles:true}));
+      const minute=form.querySelector('[aria-label="期限の分"]'),enabled=form.querySelector('.task-time-controls input');
+      const retained=enabled.checked&&minute.value==='59';
+      form.requestSubmit();
+      for(let i=0;i<100&&document.querySelector('#editor').open;i++)await new Promise(resolve=>setTimeout(resolve,20));
+      const task=JSON.parse(localStorage.getItem('my-schedule.prototype.v4')).items.find(item=>item.id==='review-time');
+      return partial&&retained&&task.due==='2026-12-15'&&task.dueTime==='23:59';
+    })()`);
+    const focused=await evaluate(`(async()=>{
+      const find=selector=>document.querySelector(selector);
+      for(let i=0;i<200&&!find('.calendar-entry-task');i++)await new Promise(resolve=>setTimeout(resolve,25));
+      const bar=[...document.querySelectorAll('.calendar-entry-task')].find(button=>button.textContent.includes('日次'));
+      bar.focus();bar.click();find('#close').click();
+      await new Promise(resolve=>setTimeout(resolve,50));
+      return document.activeElement?.classList.contains('calendar-bar')&&document.activeElement.textContent===bar.textContent;
+    })()`);
+    const todayVisible=await evaluate(`(async()=>{
+      const find=selector=>document.querySelector(selector);
+      find('[data-mode=year]').click();window.scrollTo(0,0);find('[data-today]').click();
+      for(let i=0;i<200&&find('#schedule-calendar').dataset.calendarStatus!=='ready';i++)await new Promise(resolve=>setTimeout(resolve,25));
+      const rect=find('[data-view-month="2026-12"]').getBoundingClientRect();
+      const visible=rect.top<innerHeight&&rect.bottom>0;
+      find('[data-mode=month]').click();
+      return visible;
+    })()`);
+    const stableAgenda=await evaluate(`(()=>{
+      const agenda=document.querySelector('.agenda');
+      document.querySelector('[data-nav="1"]').click();
+      return agenda===document.querySelector('.agenda');
+    })()`);
+    const clockGuard=await evaluate(`(async()=>{
+      const saved=()=>JSON.parse(localStorage.getItem('my-schedule.prototype.v4'));
+      const action=()=>document.querySelector('[data-complete=review-clock]');
+      const old=action();
+      setReviewDay('2026-12-12');
+      old.click();
+      for(let i=0;i<200&&saved().items[0].due!=='2026-12-12';i++)await new Promise(resolve=>setTimeout(resolve,25));
+      const refreshed=saved();
+      setReviewDay('2026-12-10');old.click();
+      await new Promise(resolve=>setTimeout(resolve,50));
+      if(refreshed.history.length||refreshed.taskSeries[0].currentSlot!==1||saved().history.length)return false;
+      setReviewDay('2026-12-12');
+      action().click();
+      for(let i=0;i<200&&!saved().history.length;i++)await new Promise(resolve=>setTimeout(resolve,25));
+      return saved().history.length===1&&saved().history[0].due==='2026-12-12';
+    })()`);
+    const openDelete=`(async()=>{
+      document.querySelector('#delete').click();
+      for(let i=0;i<100&&!document.querySelector('#delete-confirm').open;i++)await new Promise(resolve=>setTimeout(resolve,20));
+      return document.querySelector('#delete-confirm').open;
+    })()`;
+    const approveDelete=`document.querySelector('#delete-confirm [value=delete]').click()`;
+    await evaluate(`document.querySelector('[data-edit=review-clock]').click();document.querySelector('[name=scope]').value='one'`);
+    const savedBefore=await evaluate(`localStorage.getItem('my-schedule.prototype.v4')`);
+    if(!await evaluate(openDelete))throw Error('Could not open the occurrence deletion confirmation');
+    await command('Emulation.setTimezoneOverride',{timezoneId:'UTC'},reviewSession);
+    await evaluate(approveDelete);
+    const rejection=`document.querySelector('#notice').textContent.includes('最新の発生回')`;
+    for(let i=0;i<100&&!await evaluate(rejection);i++)await pause();
+    const zoneRejected=await evaluate(rejection);
+    await command('Emulation.setTimezoneOverride',{timezoneId:'Asia/Tokyo'},reviewSession);
+    if(!await evaluate(openDelete))throw Error('Could not retry the stale deletion');
+    await evaluate(approveDelete);
+    const expired=`document.querySelector('#notice').textContent.includes('失効しました')`;
+    for(let i=0;i<100&&!await evaluate(expired);i++)await pause();
+    const timezoneGuard=zoneRejected&&await evaluate(expired)&&savedBefore===await evaluate(`localStorage.getItem('my-schedule.prototype.v4')`);
+    const finalSlot=await evaluate(`(async()=>{
+      const key='my-schedule.prototype.v4',due='2100-01-01';
+      const saved=()=>JSON.parse(localStorage.getItem(key));
+      const button=()=>document.querySelector('[data-complete="review-final"]:not(:disabled)');
+      const wait=async condition=>{
+        for(let i=0;i<150;i++){
+          if(condition())return true;
+          await new Promise(resolve=>setTimeout(resolve,20));
+        }
+        return false;
+      };
+      if(document.querySelector('#editor').open)document.querySelector('#close').click();
+      setReviewDay(due);
+      const task={id:'review-final',type:'task',title:'架空の最終回',due,repeat:'yearly',excluded:[],pinned:false};
+      const rules=[{fromSlot:0,base:due,repeat:'yearly',anchorDay:1,anchorMonth:1,generation:'review-final-rule'}];
+      const series={seriesId:task.id,itemId:task.id,currentSlot:0,rules,exceptions:[]};
+      localStorage.setItem(key,JSON.stringify({version:4,items:[task],history:[],taskSeries:[series],
+        saveGeneration:'review-final-save',saveRevision:'review-final-revision'}));
+      dispatchEvent(new StorageEvent('storage',{key}));
+      if(!await wait(button))return false;
+      const old=button();
+      setReviewDay('2100-01-02');
+      old.click();
+      if(!await wait(()=>button()&&button()!==old&&document.querySelector('#notice').textContent.includes('最新の発生回')))return false;
+      if(saved().history.length||saved().items[0].due!==due)return false;
+      const fresh=button();
+      fresh.click();
+      if(!await wait(()=>saved().history.length===1))return false;
+      old.click();fresh.click();
+      const result=saved(),entry=result.history[0];
+      return result.items.length===0&&result.taskSeries[0].currentSlot===null&&result.history.length===1&&
+        entry.due===due&&entry.occurrence.seriesId===task.id&&entry.occurrence.slotNo===0&&entry.ruleGeneration===rules[0].generation;
+    })()`);
+    const slotLimit=await evaluate(`(async()=>{
+      const key='my-schedule.prototype.v4',saved=()=>JSON.parse(localStorage.getItem(key));
+      const wait=async condition=>{
+        for(let i=0;i<150;i++){
+          if(condition())return true;
+          await new Promise(resolve=>setTimeout(resolve,20));
+        }
+        return false;
+      };
+      const task={id:'review-limit',type:'task',title:'架空の上限系列',due:'2100-12-29',repeat:'daily',excluded:['2100-12-31'],pinned:false};
+      const normal={...task,id:'review-normal',title:'架空の正常系列',due:'2100-12-30',excluded:[]};
+      const series=(item,slot)=>({seriesId:item.id,itemId:item.id,currentSlot:slot,exceptions:[],
+        rules:[{fromSlot:slot,base:item.due,repeat:item.repeat,anchorDay:Number(item.due.slice(8)),anchorMonth:12,generation:item.id+'-rule'}]});
+      const limited=series(task,36889);
+      setReviewDay('2100-12-31');
+      localStorage.setItem(key,JSON.stringify({version:4,items:[task,normal],taskSeries:[limited,series(normal,0)],history:[],
+        saveGeneration:'review-limit-save',saveRevision:'review-limit-revision'}));
+      dispatchEvent(new StorageEvent('storage',{key}));
+      const button=id=>document.querySelector('[data-complete="'+id+'"]:not(:disabled)');
+      if(!await wait(()=>saved().items[1]?.due==='2100-12-31'&&button(task.id)&&button(normal.id)))return false;
+      const raw=localStorage.getItem(key),updated=saved();
+      if(JSON.stringify(updated.items[0])!==JSON.stringify(task)||
+        JSON.stringify(updated.taskSeries[0])!==JSON.stringify(limited)||updated.taskSeries[1].currentSlot!==1)return false;
+      button(task.id).click();
+      if(!await wait(()=>document.querySelector('#notice').textContent.includes('発生番号が保存上限')&&button(normal.id)))return false;
+      if(localStorage.getItem(key)!==raw)return false;
+      button(normal.id).click();
+      if(!await wait(()=>saved().history.length===1))return false;
+      return saved().history[0].occurrence.seriesId===normal.id&&saved().items[0].due===task.due;
+    })()`);
+    const checks={timeRetained,focused,todayVisible,stableAgenda,clockGuard,timezoneGuard,finalSlot,slotLimit};
+    console.log('Phase 3 review reproduction checks: '+JSON.stringify(checks));
+    if(!Object.values(checks).every(Boolean))throw Error('Phase 3 review reproduction failed');
+  }finally{await command('Target.disposeBrowserContext',{browserContextId:reviewContext});}
+
+  const {browserContextId:marksContext}=await command('Target.createBrowserContext');
+  try{
+    const {targetId}=await command('Target.createTarget',{url:'about:blank',browserContextId:marksContext});
+    const {sessionId}=await command('Target.attachToTarget',{targetId,flatten:true});
+    await command('Page.enable',{},sessionId);
+    await command('Emulation.setTimezoneOverride',{timezoneId:'Asia/Tokyo'},sessionId);
+    await command('Page.addScriptToEvaluateOnNewDocument',{source:`{
+      const Clock=Date,now=new Clock('2026-12-10T12:00:00').getTime();
+      globalThis.Date=class extends Clock{
+        constructor(...args){super(...(args.length?args:[now]));}
+        static now(){return now;}
+      };
+      const events=[11,21].map(day=>({id:'mark-event-'+day,type:'event',title:'架空のマーク予定 '+day,
+        start:'2026-12-'+day+'T10:00',end:'2026-12-'+day+'T11:00',allDay:false,repeat:'none',excluded:[]}));
+      const task={id:'mark-weekly',type:'task',title:'架空のマークタスク',due:'2026-12-14',repeat:'weekly',pinned:false,excluded:[]};
+      const history=[{id:'mark-completed',title:'架空の完了済み',due:'2026-12-12',completedAt:'2026-12-09T03:00:00.000Z'}];
+      localStorage.setItem('my-schedule.v4-activation.v1','{"version":1,"phase":"active"}');
+      localStorage.setItem('my-schedule.prototype.v4',JSON.stringify({version:4,items:[...events,task],history,
+        taskSeries:[],saveGeneration:'marks-generation',saveRevision:'marks-revision'}));
+    }`},sessionId);
+    await command('Page.navigate',{url:url+'index.html'},sessionId);
+    await command('Page.bringToFront',{},sessionId);
+    for(const width of [320,390]){
+      await command('Emulation.setDeviceMetricsOverride',{width,height:844,deviceScaleFactor:1,mobile:true},sessionId);
+      const check=await command('Runtime.evaluate',{expression:`(async()=>{
+        const expected=[[11,['event']],[12,[]],[14,['task']],[21,['event','task']],[28,['task']]];
+        for(const mode of ['month','year']){
+          const toggle='[data-mode='+mode+']';
+          const ready=()=>document.querySelector(toggle+'[aria-pressed=true]')&&
+            document.querySelector('#schedule-calendar')?.dataset.calendarStatus==='ready';
+          for(let i=0;i<200&&!document.querySelector(toggle);i++)await new Promise(resolve=>setTimeout(resolve,25));
+          if(!document.querySelector(toggle+'[aria-pressed=true]'))document.querySelector(toggle)?.click();
+          for(let i=0;i<200&&!ready();i++)await new Promise(resolve=>setTimeout(resolve,25));
+          if(!ready())return mode+' did not finish';
+          const calendar=document.querySelector('#schedule-calendar');
+          if(document.scrollingElement.scrollWidth>${width})return mode+' overflow';
+          const barIds=[...calendar.querySelectorAll('.calendar-bar')].map(bar=>JSON.parse(bar.dataset.calendarBar)[0]);
+          if(mode==='year'?barIds.length!==0:['mark-event-11','mark-event-21'].some(id=>!barIds.includes(id)))
+            return mode+' bars '+calendar.dataset.calendarFirst+': '+barIds.join(',');
+          for(const [day,kinds] of expected){
+            const cell=mode==='month'?calendar.querySelector('[data-day="2026-12-'+day+'"]'):
+              [...calendar.querySelectorAll('[data-view-month="2026-12"] .mini-day')].find(cell=>cell.firstChild.nodeValue===String(day));
+            const label=mode==='year'?cell:cell?.querySelector('.calendar-day-head');
+            const markers=[...(label?.querySelectorAll('.day-marks i')??[])];
+            const prefix=mode+' day '+day;
+            if(!label||markers.length!==kinds.length)return prefix+' mark count '+markers.length;
+            if(!markers.length)continue;
+            const range=document.createRange();range.selectNodeContents(label.firstChild);
+            const textBox=range.getBoundingClientRect(),cellBox=cell.getBoundingClientRect();
+            let right=cellBox.left;
+            for(const [index,mark] of markers.entries()){
+              const event=kinds[index]==='event',box=mark.getBoundingClientRect(),style=getComputedStyle(mark);
+              if(!mark.classList.contains(kinds[index]+'-mark')||box.width!==5||box.height!==5||style.flexShrink!=='0'||
+                style.backgroundColor!==(event?'rgb(37, 99, 235)':'rgb(227, 139, 38)')||style.borderRadius!==(event?'50%':'0px'))
+                return prefix+' mark style or size '+box.width+'x'+box.height;
+              if(box.left<right||box.right>cellBox.right||box.top<textBox.bottom||box.bottom>cellBox.bottom)return prefix+' overlap';
+              right=box.right;
+            }
+          }
+        }
+        return true;
+      })()`,awaitPromise:true,returnByValue:true},sessionId);
+      if(check.result?.value!==true)throw Error('Calendar mark geometry at '+width+'px: '+(check.result?.value??check.exceptionDetails?.text));
+      console.log('Calendar mark geometry at '+width+'px passed for five day types in month and year views');
+    }
+  }finally{await command('Target.disposeBrowserContext',{browserContextId:marksContext});}
 
   for(const [timezoneId,day,skippedDay] of [['Pacific/Apia','2011-12-29',true],['America/New_York','2027-03-12',false]]){
     const {browserContextId}=await command('Target.createBrowserContext');

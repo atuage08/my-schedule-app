@@ -64,7 +64,10 @@ const currentHash=hash=>typeof hash==='function'?hash():hash;
 export async function refreshNotificationStore(store,hash,{initialize=false}={}){
   const resultAtEntry=hasResultFragment(currentHash(hash));
   // A callback landing in an empty Safari/PWA partition must never seed data.
-  if(initialize&&!resultAtEntry)await store.initialize();else await store.refresh();
+  if(initialize&&!resultAtEntry){
+    const result=await store.initialize();
+    if(result?.migrated||result?.ok===false)return result;
+  }else await store.refresh();
   // Latch callbacks seen at entry, and recheck after the asynchronous read.
   // Neither malformed results nor unrelated partitions may trigger rollover.
   if(resultAtEntry||hasResultFragment(currentHash(hash)))return {ok:true,deferred:true};

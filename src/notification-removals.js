@@ -46,7 +46,8 @@ export function commitRemovals(storage,plan){
   if(storage.getItem(REMOVAL_KEY)!==encoded)throw Error('解除待ちの確定を確認できません');
 }
 export function removalEligible(entry,state){
-  const current=state?.items.find(item=>item.id===entry.itemId);
+  if(!state||state.version===4)return false;
+  const current=state.items.find(item=>item.id===entry.itemId);
   return entry.phase==='pending'&&(entry.reason==='deleted'?!current:ordinary(current)&&current.notification?.enabled===false);
 }
 export function removalPayload(entry){
@@ -56,6 +57,7 @@ export function removalPayload(entry){
 }
 export function removalURL({origin,store,operationId}){
   requireNotifications();
+  if(store.state?.version===4)throw Error('移行・復元後の解除待ちは再照合が完了するまで送信できません');
   if(!REMOVAL_READY)throw Error('解除用ショートカットの検証が終わるまで送信できません');
   if(origin!=='https://my-schedule-test.pages.dev'||!store.writable||store.protection)throw Error('解除連携を停止しています');
   const base=store.token();if(store.storage.getItem(STORAGE_KEY)!==base.raw)throw Error('現在データを確認できません');
