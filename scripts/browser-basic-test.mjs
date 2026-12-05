@@ -704,6 +704,73 @@ try{
     if(!Object.values(checks).every(Boolean))throw Error('Phase 3 review reproduction failed');
   }finally{await command('Target.disposeBrowserContext',{browserContextId:reviewContext});}
 
+  const {browserContextId:marksContext}=await command('Target.createBrowserContext');
+  try{
+    const {targetId}=await command('Target.createTarget',{url:'about:blank',browserContextId:marksContext});
+    const {sessionId}=await command('Target.attachToTarget',{targetId,flatten:true});
+    await command('Page.enable',{},sessionId);
+    await command('Emulation.setTimezoneOverride',{timezoneId:'Asia/Tokyo'},sessionId);
+    await command('Page.addScriptToEvaluateOnNewDocument',{source:`{
+      const Clock=Date,now=new Clock('2026-12-10T12:00:00').getTime();
+      globalThis.Date=class extends Clock{
+        constructor(...args){super(...(args.length?args:[now]));}
+        static now(){return now;}
+      };
+      const events=[11,21].map(day=>({id:'mark-event-'+day,type:'event',title:'架空のマーク予定 '+day,
+        start:'2026-12-'+day+'T10:00',end:'2026-12-'+day+'T11:00',allDay:false,repeat:'none',excluded:[]}));
+      const task={id:'mark-weekly',type:'task',title:'架空のマークタスク',due:'2026-12-14',repeat:'weekly',pinned:false,excluded:[]};
+      const history=[{id:'mark-completed',title:'架空の完了済み',due:'2026-12-12',completedAt:'2026-12-09T03:00:00.000Z'}];
+      localStorage.setItem('my-schedule.v4-activation.v1','{"version":1,"phase":"active"}');
+      localStorage.setItem('my-schedule.prototype.v4',JSON.stringify({version:4,items:[...events,task],history,
+        taskSeries:[],saveGeneration:'marks-generation',saveRevision:'marks-revision'}));
+    }`},sessionId);
+    await command('Page.navigate',{url:url+'index.html'},sessionId);
+    await command('Page.bringToFront',{},sessionId);
+    for(const width of [320,390]){
+      await command('Emulation.setDeviceMetricsOverride',{width,height:844,deviceScaleFactor:1,mobile:true},sessionId);
+      const check=await command('Runtime.evaluate',{expression:`(async()=>{
+        const expected=[[11,['event']],[12,[]],[14,['task']],[21,['event','task']],[28,['task']]];
+        for(const mode of ['month','year']){
+          const toggle='[data-mode='+mode+']';
+          const ready=()=>document.querySelector(toggle+'[aria-pressed=true]')&&
+            document.querySelector('#schedule-calendar')?.dataset.calendarStatus==='ready';
+          for(let i=0;i<200&&!document.querySelector(toggle);i++)await new Promise(resolve=>setTimeout(resolve,25));
+          if(!document.querySelector(toggle+'[aria-pressed=true]'))document.querySelector(toggle)?.click();
+          for(let i=0;i<200&&!ready();i++)await new Promise(resolve=>setTimeout(resolve,25));
+          if(!ready())return mode+' did not finish';
+          const calendar=document.querySelector('#schedule-calendar');
+          if(document.scrollingElement.scrollWidth>${width})return mode+' overflow';
+          const barIds=[...calendar.querySelectorAll('.calendar-bar')].map(bar=>JSON.parse(bar.dataset.calendarBar)[0]);
+          if(mode==='year'?barIds.length!==0:['mark-event-11','mark-event-21'].some(id=>!barIds.includes(id)))
+            return mode+' bars '+calendar.dataset.calendarFirst+': '+barIds.join(',');
+          for(const [day,kinds] of expected){
+            const cell=mode==='month'?calendar.querySelector('[data-day="2026-12-'+day+'"]'):
+              [...calendar.querySelectorAll('[data-view-month="2026-12"] .mini-day')].find(cell=>cell.firstChild.nodeValue===String(day));
+            const label=mode==='year'?cell:cell?.querySelector('.calendar-day-head');
+            const markers=[...(label?.querySelectorAll('.day-marks i')??[])];
+            const prefix=mode+' day '+day;
+            if(!label||markers.length!==kinds.length)return prefix+' mark count '+markers.length;
+            if(!markers.length)continue;
+            const range=document.createRange();range.selectNodeContents(label.firstChild);
+            const textBox=range.getBoundingClientRect(),cellBox=cell.getBoundingClientRect();
+            let right=cellBox.left;
+            for(const [index,mark] of markers.entries()){
+              const event=kinds[index]==='event',box=mark.getBoundingClientRect(),style=getComputedStyle(mark);
+              if(!mark.classList.contains(kinds[index]+'-mark')||box.width!==5||box.height!==5||style.flexShrink!=='0'||
+                style.backgroundColor!==(event?'rgb(37, 99, 235)':'rgb(227, 139, 38)')||style.borderRadius!==(event?'50%':'0px'))
+                return prefix+' mark style or size '+box.width+'x'+box.height;
+              if(box.left<right||box.right>cellBox.right||box.top<textBox.bottom||box.bottom>cellBox.bottom)return prefix+' overlap';
+              right=box.right;
+            }
+          }
+        }
+        return true;
+      })()`,awaitPromise:true,returnByValue:true},sessionId);
+      if(check.result?.value!==true)throw Error('Calendar mark geometry at '+width+'px: '+(check.result?.value??check.exceptionDetails?.text));
+      console.log('Calendar mark geometry at '+width+'px passed for five day types in month and year views');
+    }
+  }finally{await command('Target.disposeBrowserContext',{browserContextId:marksContext});}
+
   for(const [timezoneId,day,skippedDay] of [['Pacific/Apia','2011-12-29',true],['America/New_York','2027-03-12',false]]){
     const {browserContextId}=await command('Target.createBrowserContext');
     try{

@@ -83,6 +83,7 @@
 .year-month strong{font-size:.8rem}
 .mini-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));text-align:center;font-size:.64rem;line-height:1.5}
 .mini-day{min-width:0;min-height:19px;display:flex;align-items:center;flex-direction:column}
+.mini-day .day-marks i{display:inline-block;width:5px;height:5px;flex-shrink:0}
 .mini-day.today{box-shadow:inset 0 0 0 1px var(--green)}
 .mini-day.selected{background:#eaf1e8}
 .mini-day.unavailable{opacity:.4}
